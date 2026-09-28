@@ -1,0 +1,196 @@
+[project]
+name = "nunchux-attnbwd"
+version = "0.1.0"
+description = "Attention backward-pass backends for training on Blackwell and Hopper GPUs"
+readme = "README.md"
+requires-python = ">=3.14"
+license = { file = "LICENSE" }
+authors = [{ name = "Nunchux AI, Inc.", email = "contact@nunchux.ai" }]
+keywords = ["cuda", "pytorch", "attention", "backward", "training", "kernels"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Free Threading :: 3 - Stable",
+    "Programming Language :: C++",
+    "Programming Language :: CUDA",
+    "Private :: Do Not Upload",
+]
+dependencies = [
+    "torch>=2.13.0",
+    "numpy>=2.4.0",
+]
+
+[project.optional-dependencies]
+# CUDA variant extras select the torch index (mutually exclusive, see [tool.uv]).
+cu130 = ["torch>=2.13.0"]
+cu132 = ["torch>=2.13.0"]
+# The Triton backend. On Python 3.14t importing triton re-enables the GIL unless
+# PYTHON_GIL=0 is set; the Makefile exports it.
+triton = ["triton>=3.7"]
+# The FlashAttention-4 backend (cute DSL, pure-Python wheel). The pin set is the one
+# nunchux-omni qualified on B300; b25's own cutlass-dsl metadata is corrected by the
+# [tool.uv] override-dependencies below.
+fa4 = [
+    "flash-attn-4[cu13]==4.0.0b25",
+    "nvidia-cutlass-dsl[cu13]==4.7.0",
+    "nvidia-cutlass-dsl-libs-base==4.7.0",
+    "nvidia-cutlass-dsl-libs-core==4.7.0",
+    "nvidia-cutlass-dsl-libs-cu13==4.7.0",
+    "quack-kernels==0.6.4",
+]
+dev = [
+    "pytest>=9.0.0",
+    "pytest-cov>=7.0.0",
+    "ruff>=0.14.0",
+    "clang-format>=22.1.0",
+    "pre-commit>=4.5.0",
+]
+# Needed in the venv for --no-build-isolation installs and editable auto-rebuild.
+build = [
+    "scikit-build-core>=0.10",
+    "pybind11>=3.0.0",
+    "cmake>=3.28",
+    "ninja>=1.11",
+]
+
+[tool.uv]
+prerelease = "if-necessary"
+# torch-c-dlpack-ext (a flash-attn-4 dependency) has no cp314t wheel on PyPI and its
+# sdist imports torch at build time.
+extra-build-dependencies = { torch-c-dlpack-ext = [{ requirement = "torch", match-runtime = true }] }
+conflicts = [[{ extra = "cu130" }, { extra = "cu132" }]]
+override-dependencies = [
+    "nvidia-cutlass-dsl[cu13]==4.7.0",
+    "quack-kernels==0.6.4",
+]
+
+[tool.uv.sources]
+torch = [
+    { index = "torch-cu130", extra = "cu130" },
+    { index = "torch-cu132", extra = "cu132" },
+]
+
+[[tool.uv.index]]
+name = "torch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[[tool.uv.index]]
+name = "torch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+# ============================================================================
+# Build (scikit-build-core). The CUDA extension is optional: CMakeLists.txt
+# returns early without nvcc or with NUNCHUX_ATTNBWD_CUDA=0 and the wheel is
+# pure Python. On GPU boxes install with --no-build-isolation so the compile
+# links the venv's CUDA-variant torch (see Makefile).
+# ============================================================================
+[build-system]
+requires = [
+    "scikit-build-core>=0.10",
+    "pybind11>=3.0.0",
+    "torch>=2.13.0",
+    "ninja>=1.11",
+    "cmake>=3.28",
+]
+build-backend = "scikit_build_core.build"
+
+[tool.scikit-build]
+cmake.version = ">=3.28"
+build.verbose = true
+build-dir = "build/skbuild/{state}/{wheel_tag}"
+editable.rebuild = false
+editable.verbose = false
+
+[tool.scikit-build.cmake.define]
+NUNCHUX_ATTNBWD_CUDA = { env = "NUNCHUX_ATTNBWD_CUDA", default = "auto" }
+
+[tool.scikit-build.sdist]
+exclude = ["kernels/**", "src/nunchux/attnbwd/csrc/**"]
+
+[tool.scikit-build.wheel]
+# ``nunchux`` is a PEP 420 namespace shared with nunchux-kernels: this project
+# ships only ``nunchux.attnbwd`` and must NOT carry ``nunchux/__init__.py``
+# (scripts/check_wheel.py enforces its absence).
+packages = ["src/nunchux"]
+exclude = ["nunchux/attnbwd/csrc/**", "include/**", "lib/**"]
+
+# ============================================================================
+# Ruff
+# ============================================================================
+[tool.ruff]
+line-length = 99
+indent-width = 4
+target-version = "py314"
+extend-exclude = ["benchmarks/results"]
+
+[tool.ruff.format]
+docstring-code-format = true
+quote-style = "double"
+indent-style = "space"
+exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["B", "C4", "C90", "E", "F", "I", "N", "S", "W", "ANN", "UP"]
+ignore = ["ANN401"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ANN", "D", "N806", "N803", "S101", "S311", "S603", "S607"]
+"benchmarks/*" = ["ANN", "S101", "S603", "S607", "N806", "N803", "C901"]
+"examples/*" = ["ANN", "S101", "N806", "N803"]
+"__init__.py" = ["F401"]
+# Triton kernels: uppercase constexpr names, untyped jit params, asserts.
+"src/nunchux/attnbwd/backends/triton_kernels.py" = ["N803", "N806", "ANN", "S101", "C901", "E741"]
+"src/nunchux/attnbwd/backends/_pisa_reference.py" = ["N803", "N806", "E741"]
+"src/nunchux/attnbwd/reference.py" = ["N803", "N806", "E741"]
+"src/nunchux/attnbwd/mxfp8_reference.py" = ["N803", "N806", "E741"]
+"src/nunchux/attnbwd/backends/pisa.py" = ["N806"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.isort]
+known-first-party = ["nunchux"]
+
+# ============================================================================
+# Pytest
+# ============================================================================
+[tool.pytest.ini_options]
+minversion = "7.0"
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+log_cli = true
+log_cli_level = "INFO"
+log_cli_format = "    %(message)s"
+markers = [
+    "gpu: needs a CUDA device (deselect with -m 'not gpu')",
+    "fa4: needs flash_attn (FlashAttention-4 cute DSL)",
+    "triton: needs triton",
+    "cuda_ext: needs the compiled nunchux.attnbwd._C extension",
+    "pisa: needs nunchux-omni's PiSA kernels",
+    "slow: slow tests",
+]
+filterwarnings = [
+    "error",
+    "ignore::DeprecationWarning",
+    # triton / cutlass-dsl re-enable the GIL on 3.14t when PYTHON_GIL is unset
+    "ignore:The global interpreter lock:RuntimeWarning",
+    # torch's autograd thread sets up its CUDA context lazily and says so
+    "ignore:Attempting to run cuBLAS:UserWarning",
+    # cutlass DSL warns about FA4's aux_data argument type on every backward compile
+    "ignore:.*cannot be converted to a JitArgument.*:UserWarning",
+]
+
+[tool.coverage.run]
+source = ["nunchux.attnbwd"]
+branch = true
+omit = ["tests/*", "**/__pycache__/*"]
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 20
+exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "raise NotImplementedError"]

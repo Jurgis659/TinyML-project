@@ -1,0 +1,43 @@
+---
+Language: Cpp
+BasedOnStyle: LLVM
+
+# --- Indentation ---
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 120
+AccessModifierOffset: -4
+IndentPPDirectives: None    # keep `#pragma` / `#if` at column 0
+
+# --- Braces & Wrapping ---
+BreakBeforeBraces: Attach
+BraceWrapping:
+  AfterNamespace: false
+  SplitEmptyFunction: false
+  SplitEmptyRecord: false
+  SplitEmptyNamespace: false
+
+# --- Alignment ---
+PointerAlignment: Right       # `int *ptr`, `const Foo *bar`
+ReferenceAlignment: Pointer
+AlignAfterOpenBracket: Align  # preserve the current hanging‑indent style
+AlignConsecutiveAssignments: true
+AlignConsecutiveDeclarations: false
+AlignOperands: Align
+
+# --- Vertical Spacing ---
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: false
+AllowShortBlocksOnASingleLine: false
+BinPackParameters: false   # one parameter per line (as written)
+BinPackArguments: false
+
+# --- Includes ---
+SortIncludes: false        # GOOD: Keeps delicate Python/CUDA include order
+IncludeBlocks: Preserve
+
+# --- C++ Specifics ---
+SpaceAfterTemplateKeyword: false
+BreakTemplateDeclarations: Yes
+SortUsingDeclarations: false

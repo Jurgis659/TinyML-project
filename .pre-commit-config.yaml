@@ -1,0 +1,19 @@
+# Local hooks only (no network): they run the tools from the project venv.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --no-sync ruff check --fix
+        language: system
+        types_or: [python]
+      - id: ruff-format
+        name: ruff format
+        entry: uv run --no-sync ruff format
+        language: system
+        types_or: [python]
+      - id: clang-format
+        name: clang-format
+        entry: uv run --no-sync clang-format -i
+        language: system
+        types_or: [c++, cuda]

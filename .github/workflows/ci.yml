@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  # triton and cutlass-dsl re-enable the GIL on 3.14t unless this is set.
+  PYTHON_GIL: "0"
+
+jobs:
+  # ------------------------------------------------------------------
+  # Lint and formatting. Fails fast, needs no torch.
+  # ------------------------------------------------------------------
+  quality:
+    name: Code quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Install dev tools
+        run: uv sync --extra dev --no-install-project
+
+      - name: ruff check
+        run: uv run --no-sync ruff check .
+
+      - name: ruff format --check
+        run: uv run --no-sync ruff format --check .
+
+  # ------------------------------------------------------------------
+  # CPU tests: pure-Python install (NUNCHUX_ATTNBWD_CUDA=0), GPU tests deselected.
+  # ------------------------------------------------------------------
+  test-cpu:
+    name: CPU tests (no extension)
+    runs-on: ubuntu-latest
+    needs: quality
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Install dependencies
+        # The build extra provides scikit-build-core, cmake and ninja for the
+        # --no-build-isolation install below.
+        run: uv sync --extra dev --extra triton --extra build --no-install-project
+
+      - name: Install the package without the CUDA extension
+        run: NUNCHUX_ATTNBWD_CUDA=0 uv pip install -e . --no-build-isolation --no-deps
+
+      - name: Run CPU tests
+        run: uv run --no-sync pytest -m "not gpu"
+
+  # ------------------------------------------------------------------
+  # GPU tests: placeholder until a self-hosted runner with a Hopper or
+  # Blackwell GPU and CUDA >= 13.0 is attached. When it is, drop `if: false`,
+  # label the runner, and run `make setup` then `make test-gpu`.
+  # ------------------------------------------------------------------
+  test-gpu:
+    name: GPU tests (self-hosted, disabled)
+    if: false
+    runs-on: [self-hosted, Linux, X64, gpu]
+    needs: quality
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Build with the CUDA extension for the local GPU
+        run: make setup
+
+      - name: Run the GPU tests
+        run: make test-gpu
