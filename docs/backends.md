@@ -11,7 +11,8 @@ verdict per backend for one call. This page is the same information in prose.
 | `triton` | bwd | any CUDA | 128 | bf16 | no | no | no | yes (no atomics) | `folded`, `p_byte`, `beta`, `rowmax`, `preprocess` | `triton` |
 | `sdpa` | fwd, bwd | any CUDA | multiples of 8 up to 256 | bf16, fp16 | yes | no | yes | no | | torch |
 | `reference` | fwd, bwd | any device | any | bf16, fp16, fp32, fp64 | yes | no | yes | yes | | torch |
-| `pisa` | coupled | 100, 103 | 128 | bf16 | no | own gate | no | no | `density`, `order`, `kept`, `protected_ranges`, `chunk_stats` | nunchux-omni PiSA kernels, `flash_attn.cute.interface` |
+| `pisa` | coupled | 100, 103 | 128 | bf16 | no | own gate | no | no (`engine="triton"`: yes) | `density`, `order`, `kept`, `protected_ranges`, `chunk_stats`, `engine` | nunchux-omni PiSA kernels, `flash_attn.cute.interface` |
+| `pisa_triton` | bwd (never auto) | any CUDA | 128 | bf16 | no | PiSA keep set | no | yes (no atomics) | `kept`, `order`, `chunk_stats`, `folded`, `p_byte`, `beta`, `rowmax`, `preprocess`, `density`, `protected_ranges` | `triton` |
 | `cuda` | bwd (never auto) | 90, 100, 103, 120 | 128 | bf16 | | | | | | the compiled `nunchux.attnbwd._C` |
 
 Priority for `auto` (backward): `fa4 > triton > sdpa > reference` on sm90/100/103/120,
@@ -97,6 +98,61 @@ own forward at the bf16 floor for S in {2091, 4224}, densities {0.2, 0.5}, order
 {1, 2}; density 1.0 reproduces FA4 dense bit for bit in out/dk/dv; the decoupled
 backward matches the Function; the fp64 reference passes its closed-form-vs-autograd,
 all-kept-equals-dense and gradcheck tests on the CPU.
+
+`engine="triton"` (default `"fa4"`) runs the backward through `pisa_triton` below with
+the forward's keep set and chunk statistics (`vbar = vc / L`); the forward is unchanged.
+
+## `pisa_triton`
+
+The PiSA backward as Triton kernels, reachable by name only (never `auto`), for a
+forward that produced the FINAL output and the MERGED lse with a keep set `kept` (int32
+`[B*H, Tq, NS]`, chunk ids per 256-row query tile, a stop-gradient). The math is
+`backends/_pisa_reference.pisa_backward`: the exact block-sparse half on the kept
+128-row chunks plus one virtual token per skipped chunk (logit `scale q.kc_j + log L_j`,
+value `vbar_j`) and, for `order=2`, the Taylor term through `h`. Six launches, no
+atomics, no `[B, S, H, D]` fp32 temporaries:
+
+1. preprocess `D = rowsum(dO * O)` (the Triton kernel or the extension's, `preprocess=`);
+2. keep-set metadata, one launch: per chunk the ascending list of tiles that keep it
+   (a match-and-cumsum, no argsort) and a cleaned copy of `kept` with out-of-range and
+   repeated ids set to -1;
+3. dQ over Q blocks (64 rows): the tile's kept chunks exactly (128-row tiles, a fixed
+   trip count of `NS`, the next id prefetched one iteration ahead so the loads pipeline), then
+   every other chunk as a virtual token in blocks of 64 chunks; emits
+   `gamma_i = sum_j Pt_ij` and the order-2 row term;
+4. `dh = (scale / S) (gamma q)^T dO` per head (a torch bmm, order 2 only);
+5. the virtual-token dK/dV (`dkc`, `dvbar` per chunk), the dense dK/dV kernel with
+   `K := kc, V := vbar`, its Q loop split over programs (512 rows each) with the
+   partials summed in a fixed order by the next kernel;
+6. dK/dV over 128-row chunks: the exact half over the tiles that keep the chunk, then
+   the scatter epilogue `dkc / L + (v - vbar) dh^T`, `dvbar / L + (k - kc) dh`. Programs
+   take the (head, chunk) pairs most-tiles-first (a stable sort of the counts), which
+   removes the load-imbalance tail of uneven keep sets without changing any program's
+   reduction order.
+
+Base-2 softmax as in `triton`; `folded=True` takes `q_hat = q * scale * log2(e)` (the
+MXFP8 mode), `p_byte`/`beta`/`rowmax` apply the byte-estimated P to the exact half's
+`dv` product. `chunk_stats=(kc, vbar, h)` (as `_pisa_reference.chunk_stats`) skips the
+recomputation; without it one Triton launch computes the means in fp32 and `h` from
+tf32 dots of the fp32-centred rows (ten times closer to the fp32 reference than the
+bf16 eager computation). Wrapped as
+`torch.library.custom_op("nunchux_attnbwd::pisa_triton_bwd")` with a fake. With every
+chunk kept the virtual half contributes exact zeros and `dv` is bit-identical to
+`triton_core_backward` on the same operands.
+
+Tiles: 64 x 128 (Q x KV), 8 warps, 2 stages for the dQ and virtual dK/dV kernels and 3
+for the exact dK/dV kernel (`num_stages + 1`, capped at 3; 128 x 128 tiles and a third
+stage on dQ exhaust shared memory on sm_103); blocks of 64 chunks in the virtual half
+(32 makes the dots ineligible for MMAv5).
+
+Limits in v1: head_dim 128, square, non-causal, no GQA, S must have `ceil(S/256)` tiles
+in `kept` (uniform `NS`).
+
+Verified: the gradient of the fp32 reference forward with the same keep set at the
+bf16 floor (ratios at most 1.0) for S in {1024, 2091}, orders {1, 2}, `NS` in {2, 6};
+density 1.0 `dv` bit-identical to the dense Triton backward; deterministic; padding
+and duplicate `kept` entries change nothing; `folded` and `p_byte` against their
+torch models; opcheck and a `torch.compile` smoke.
 
 ## `cuda`
 

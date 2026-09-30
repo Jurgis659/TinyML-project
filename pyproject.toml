@@ -144,6 +144,8 @@ ignore = ["ANN401"]
 "__init__.py" = ["F401"]
 # Triton kernels: uppercase constexpr names, untyped jit params, asserts.
 "src/nunchux/attnbwd/backends/triton_kernels.py" = ["N803", "N806", "ANN", "S101", "C901", "E741"]
+"src/nunchux/attnbwd/backends/pisa_triton.py" = ["N803", "N806", "ANN", "S101", "C901", "E741"]
+"src/nunchux/attnbwd/backends/pisa_gate_triton.py" = ["N803", "N806", "ANN", "S101", "C901", "E741"]
 "src/nunchux/attnbwd/backends/_pisa_reference.py" = ["N803", "N806", "E741"]
 "src/nunchux/attnbwd/reference.py" = ["N803", "N806", "E741"]
 "src/nunchux/attnbwd/mxfp8_reference.py" = ["N803", "N806", "E741"]
