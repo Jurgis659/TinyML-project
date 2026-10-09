@@ -4,7 +4,7 @@
 reference of the same function and keep set; density 1.0 reproduces the dense Triton
 backward; determinism; a dead chunk gets its scatter term alone; padded and duplicated keep
 sets change nothing; the folded (MXFP8) mode; byte-P dV; opcheck, torch.compile and
-SMOKE-grade timing; the backend-level surface."""
+SMOKE-grade timing; sharp-attention regimes; the backend-level surface."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from nunchux.attnbwd import attention_backward, explain
 from nunchux.attnbwd.backends import _pisa_reference as ref
 from nunchux.attnbwd.utils import LOG2E
 from tests._helpers import floor_check, grads_of, maxabs, rel_l2
-from tests._inputs import make_qkv
+from tests._inputs import REGIMES, channel_gain, logit_spread_std, make_qkv, make_qkv_sharp
 from tests._pisa_gate import gate_kept
 from tests.conftest import requires_pisa, requires_sm, requires_triton
 
@@ -394,6 +394,46 @@ def test_timing_smoke(density):
         dense_ms * density,
         pisa_ms / (dense_ms * density),
     )
+
+
+# ----------------------------------------------------------- 9. sharp regimes
+
+
+@pytest.mark.parametrize("regime", list(REGIMES))
+def test_sharp_regime_vs_reference(regime, log_metrics):
+    """Attention sharpness from flat to extreme (``make_qkv_sharp``: QK-norm-like gains on 8
+    channels of q and k), gate50 keep set, order 2. The regime number is the logit-spread
+    multiplier: the nominal target is the flat case's measured spread times it (0.25 ->
+    1.5, 12, 36), the per-channel gain is derived from it (``channel_gain``: both sides
+    carry the gain, so the sharpened channels' logit variance grows as gain**4), and the
+    measured spread must sit within [0.5x, 2x] of the nominal. flat/typical/sharp: the
+    floor rule (2, 3, 3, 3); extreme: every output finite, the ratios logged."""
+    seq, mult = 2091, REGIMES[regime]
+    gain = channel_gain(mult, D)
+    q, k, v, dout = make_qkv_sharp(B, seq, H, D, gain=gain, device="cuda")
+    flat_q, flat_k, _, _ = make_qkv_sharp(B, seq, H, D, gain=1.0, device="cuda")
+    nominal = logit_spread_std(flat_q, flat_k, SCALE) * mult
+    spread = logit_spread_std(q, k, SCALE)
+    log.info(
+        "regime=%s gain=%.3f logit spread std %.3f (nominal %.3f)", regime, gain, spread, nominal
+    )
+    assert 0.5 * nominal <= spread <= 2.0 * nominal, (
+        f"spread {spread:.3f} vs nominal {nominal:.3f}"
+    )
+
+    kept = _kept("gate50", q, k, v, seq)
+    truth, floor = _truth_and_floor(q, k, v, dout, kept, 2)
+    kernel = _run(q, k, v, dout, kept, 2)
+    for lbl, t in zip(LABELS, kernel, strict=True):
+        assert torch.isfinite(t).all(), f"{lbl} has non-finite entries"
+    limits = (math.inf,) * 4 if regime == "extreme" else (2.0, 3.0, 3.0, 3.0)
+    rows = floor_check(kernel, truth, floor, limits=limits)
+    for lbl, err, fl, ratio in rows:
+        log_metrics(
+            f"pisa_triton regime={regime} {lbl} kernel={err:.3e} floor={fl:.3e} ratio={ratio:.2f}",
+            kernel[LABELS.index(lbl)],
+            truth[LABELS.index(lbl)],
+        )
 
 
 # ----------------------------------------------------------- backend surface
