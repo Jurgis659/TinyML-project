@@ -51,21 +51,40 @@ __all__ = ["PisaBackend", "kept_to_block_mask", "pisa_attention", "pisa_select"]
 
 TILE_Q, CHUNK_K = Q_BLOCK, KV_BLOCK  # PiSA gate tile x KV chunk == FA4's SM100 sparse block
 _OMNI_PISA = "nunchux.omni.engine.substrate.attention.backends.pisa"
-_tma_installed = False
 
 
 def _pisa_kernels() -> tuple[Any, Any]:
-    """omni's ``(kernels, gate)`` modules, with the TMA allocator installed once."""
-    global _tma_installed  # noqa: PLW0603
+    """omni's ``(kernels, gate)`` modules, with the TMA allocator installed in this context.
+
+    Triton keeps its allocator in a ``ContextVar`` (``triton.runtime._allocation``), so
+    an allocator installed once per process is invisible to every other context: the
+    non-reentrant activation checkpoint recomputes the forward on the autograd engine's
+    thread, whose context still holds Triton's ``NullAllocator``, and the kernels fail
+    with "no allocator was set". Installing whenever the current context has none is a
+    ContextVar read per call and makes the recompute safe.
+    """
     from nunchux.omni.engine.substrate.attention.backends.pisa import (  # noqa: PLC0415
         gate,
         kernels,
     )
 
-    if not _tma_installed:
+    if _allocator_missing():
         kernels.install_tma_allocator()
-        _tma_installed = True
     return kernels, gate
+
+
+def _allocator_missing() -> bool:
+    """``True`` unless Triton's allocator ContextVar holds a real allocator in this context.
+
+    Falls back to ``True`` (install on every call) when Triton does not expose the
+    ContextVar under the expected names.
+    """
+    try:
+        from triton.runtime import _allocation  # noqa: PLC0415
+
+        return isinstance(_allocation._allocator.get(), _allocation.NullAllocator)
+    except AttributeError, ImportError:
+        return True
 
 
 def _geometry(seq: int) -> tuple[int, int, int]:

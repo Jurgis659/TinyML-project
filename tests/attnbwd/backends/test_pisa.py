@@ -134,6 +134,33 @@ def test_head_dim_and_causal_are_refused():
         attention(q, k, v, backend="pisa", causal=True)
 
 
+@pytest.mark.parametrize("engine", ["fa4", "triton"])
+def test_checkpoint_recompute_has_allocator(engine, log_metrics):
+    """Non-reentrant activation checkpointing recomputes the forward on the autograd
+    engine's thread, where Triton's allocator ContextVar is unset: the recompute must
+    still launch omni's kernels (no "no allocator was set") and give the eager
+    gradients. omni folds ``h`` with fp32 atomics, so the recomputed forward is not
+    bit-reproducible and the gradients are compared at bf16-rounding distance."""
+    import torch.utils.checkpoint as cp
+
+    q, k, v, dout = make_qkv(B, 2091, H, D, device="cuda")
+
+    def fn(a, b, c):
+        return attention(a, b, c, backend="pisa", engine=engine, density=0.5, order=2)
+
+    def run(checkpointed: bool):
+        a, b, c = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+        out = cp.checkpoint(fn, a, b, c, use_reentrant=False) if checkpointed else fn(a, b, c)
+        out.backward(dout)
+        return a.grad, b.grad, c.grad
+
+    eager = run(False)
+    recomputed = run(True)  # the recompute runs on the engine thread: must not raise
+    for lbl, got, want in zip(LABELS[1:], recomputed, eager, strict=True):
+        m = log_metrics(f"checkpoint recompute engine={engine} {lbl}", got, want)
+        assert m["rrmse"] < 1e-3, f"{lbl}: checkpointed vs eager rrmse {m['rrmse']:.3e}"
+
+
 @pytest.mark.slow
 def test_distance_to_dense(log_metrics):
     """How far PiSA's gradient is from DENSE attention's (approximation quality, logged).
