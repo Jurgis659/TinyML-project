@@ -148,9 +148,7 @@ def test_mxfp8_mode_matches_autograd(seq, p_mode, d_from, p_byte, log_metrics):
         v,
         dout,
     )
-    rows = floor_check(
-        kernel, truth, floor, limits=(2.0, 3.0, 3.0, 3.0 if p_byte or p_mode == "exact" else 1e9)
-    )
+    rows = floor_check(kernel, truth, floor, limits=(2.0, 3.0, 3.0, 3.0))
     for lbl, _err, _fl, ratio in rows:
         log_metrics(
             f"mxfp8 {p_mode}/{d_from}/byte={p_byte} S={seq} {lbl} ratio={ratio:.2f}",

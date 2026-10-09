@@ -16,6 +16,7 @@ The row term uses the CUDA extension's ``bwd_preprocess`` when it is built and
 
 from __future__ import annotations
 
+import warnings
 from typing import Any, ClassVar
 
 import torch
@@ -113,6 +114,12 @@ class TritonBackend(BackwardBackend):
         fold = spec.effective_scale * LOG2E
         q_hat = q if folded else (q.float() * fold).to(q.dtype)
         rowmax = kw.get("rowmax")
+        if kw.get("p_byte", False) and rowmax is None:
+            warnings.warn(
+                "triton: p_byte=True without rowmax takes the byte grid relative to the lse, "
+                "which is not the forward's byte grid; pass rowmax or leave p_byte off",
+                stacklevel=2,
+            )
         dq, dk, dv = triton_bwd(
             q_hat,
             k,

@@ -125,6 +125,28 @@ def test_parity_with_reference(seq, order, keep, log_metrics):
         )
 
 
+# ------------------------------------------------------- 1b. every chunk virtual
+
+
+@pytest.mark.parametrize("seq", [1024, 2091])
+@pytest.mark.parametrize("order", [1, 2])
+def test_all_virtual_matches_reference(seq, order, log_metrics):
+    """``kept = -1`` everywhere: the virtual half alone (no exact chunks) sits at the floor."""
+    q, k, v, dout = make_qkv(B, seq, H, D, device="cuda")
+    tq = math.ceil(seq / ref.TILE)
+    kept = torch.full((B * H, tq, 1), -1, dtype=torch.int32, device=q.device)
+    truth, floor = _truth_and_floor(q, k, v, dout, kept, order)
+    kernel = _run(q, k, v, dout, kept, order)
+    rows = floor_check(kernel, truth, floor)
+    for lbl, err, fl, ratio in rows:
+        log_metrics(
+            f"pisa_triton all-virtual S={seq} order={order} {lbl} "
+            f"kernel={err:.3e} floor={fl:.3e} ratio={ratio:.2f}",
+            kernel[LABELS.index(lbl)],
+            truth[LABELS.index(lbl)],
+        )
+
+
 # ------------------------------------------------------------- 2. density 1.0
 
 

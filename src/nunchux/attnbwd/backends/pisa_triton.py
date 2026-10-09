@@ -28,6 +28,7 @@ bit-identical to ``triton_core_backward`` on the same operands.
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any, ClassVar
 
 import torch
@@ -902,6 +903,13 @@ def pisa_triton_backward(  # noqa: PLR0913
     tuple[Tensor, Tensor, Tensor]
         ``(dq, dk, dv)`` bf16 ``[B, S, H, D]``.
     """
+    if p_byte and rowmax is None:
+        warnings.warn(
+            "pisa_triton: p_byte=True without rowmax takes the byte grid relative to the lse, "
+            "which is not the forward's byte grid (dv differs by a few percent); pass the "
+            "forward's row max or leave p_byte off",
+            stacklevel=2,
+        )
     if chunk_stats is None:
         kc, vbar, hmat = _stats_from_kv(k, v)
     else:
