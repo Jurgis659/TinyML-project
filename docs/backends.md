@@ -11,7 +11,7 @@ verdict per backend for one call. This page is the same information in prose.
 | `triton` | bwd | any CUDA | 128 | bf16 | no | no | no | yes (no atomics) | `folded`, `p_byte`, `beta`, `rowmax`, `preprocess` | `triton` |
 | `sdpa` | fwd, bwd | any CUDA | multiples of 8 up to 256 | bf16, fp16 | yes | no | yes | no | | torch |
 | `reference` | fwd, bwd | any device | any | bf16, fp16, fp32, fp64 | yes | no | yes | yes | | torch |
-| `pisa` | coupled | 100, 103 | 128 | bf16 | no | own gate | no | no (`engine="triton"`: yes) | `density`, `order`, `kept`, `protected_ranges`, `chunk_stats`, `engine` | nunchux-omni PiSA kernels, `flash_attn.cute.interface` |
+| `pisa` | coupled | 100, 103 | 128 | bf16 | no | own gate | no | no (`engine="triton"`: yes) | `density`, `order`, `kept`, `protected_ranges`, `chunk_stats`, `engine`, `p_byte` | nunchux-omni PiSA kernels, `flash_attn.cute.interface` |
 | `pisa_triton` | bwd (never auto) | any CUDA | 128 | bf16 | no | PiSA keep set | no | yes (no atomics) | `kept`, `order`, `chunk_stats`, `folded`, `p_byte`, `beta`, `rowmax`, `preprocess`, `density`, `protected_ranges` | `triton` |
 | `cuda` | bwd (never auto) | 90, 100, 103, 120 | 128 | bf16 | | | | | | the compiled `nunchux.attnbwd._C` |
 
@@ -90,8 +90,8 @@ oracle every other backend is measured against.
 Coupled. See `docs/design.md` section 6. Extras: `density` (gate density, default 0.5),
 `order` (1 or 2, default 2), `kept` (int32 `[B*H, Tq, NS]` chunk ids per 256-row query
 tile, overrides the gate), `protected_ranges` (token ranges the gate always keeps),
-`chunk_stats` (backward only). Needs nunchux-omni's PiSA kernels and FA4; SM100/103;
-head_dim 128; square; non-causal.
+`chunk_stats` (backward only), `engine` and `p_byte` (below). Needs nunchux-omni's PiSA
+kernels and FA4; SM100/103; head_dim 128; square; non-causal.
 
 Verified (from the omni venv, `make test-pisa`): the kernel path is the gradient of its
 own forward at the bf16 floor for S in {2091, 4224}, densities {0.2, 0.5}, orders
@@ -101,6 +101,11 @@ all-kept-equals-dense and gradcheck tests on the CPU.
 
 `engine="triton"` (default `"fa4"`) runs the backward through `pisa_triton` below with
 the forward's keep set and chunk statistics (`vbar = vc / L`); the forward is unchanged.
+`p_byte=True` (that engine only; `engine="fa4"` rejects it at the `attention()` call)
+uses the byte-estimated P in the exact half's `dv` product. The byte grid is taken
+relative to the merged lse, not the forward's row max, because no PiSA forward exposes
+one; `dq` and `dk` are untouched and `dv` moves by a few percent (the Triton backend
+warns about the missing `rowmax`).
 
 ## `pisa_triton`
 

@@ -22,7 +22,9 @@ gate), ``protected_ranges`` (token ranges the gate always keeps), ``chunk_stats`
 (backward only: the forward's ``(kc, vc, h)``, recomputed when absent), ``engine``
 (the backward implementation: ``"fa4"``, the composite above, or ``"triton"``, the
 fused deterministic kernels of :mod:`.pisa_triton` fed the same keep set and chunk
-statistics).
+statistics), ``p_byte`` (``engine="triton"`` only: the byte-estimated P in the exact
+half's ``dV`` product; the byte grid is taken relative to the merged lse because no
+PiSA forward exposes a row max).
 
 Layout ``[B, S, H, D]`` bf16, head_dim 128, non-causal, square, SM100/SM103 (where
 the omni kernels and FA4's sparse backward run).
@@ -153,7 +155,7 @@ class PisaBackend(CoupledBackend):
         square_only=True,
         coupled=True,
         extras=frozenset(
-            {"density", "order", "kept", "protected_ranges", "chunk_stats", "engine"}
+            {"density", "order", "kept", "protected_ranges", "chunk_stats", "engine", "p_byte"}
         ),
     )
 
@@ -253,18 +255,20 @@ class PisaBackend(CoupledBackend):
         order: int = 2,
         chunk_stats: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         engine: str = "fa4",
+        p_byte: bool = False,
         **_gate_kw: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(dq, dk, dv)`` from the forward's ``(out, lse)`` and its keep set.
 
         ``density`` and ``protected_ranges`` are accepted and ignored (the keep set is
         already decided). Without ``chunk_stats`` the chunk statistics are recomputed.
-        ``engine="triton"`` hands the same tuple to :class:`.pisa_triton.PisaTritonBackend`.
+        ``engine="triton"`` hands the same tuple to :class:`.pisa_triton.PisaTritonBackend`;
+        ``p_byte`` (that engine only) uses the byte-estimated P in the exact half's
+        ``dv`` product, on a grid relative to the merged lse (no row max is available).
         """
         if kept is None:
             raise ValueError("the pisa backward needs the forward's keep set: pass kept=...")
-        if engine not in ("fa4", "triton"):
-            raise ValueError(f"engine must be 'fa4' or 'triton', got {engine!r}")
+        _check_engine(engine, p_byte)
         kernels, _gate = _pisa_kernels()
         scale = spec.effective_scale
         with torch.no_grad():
@@ -277,7 +281,9 @@ class PisaBackend(CoupledBackend):
             else:
                 kc, vc, h = chunk_stats
             if engine == "triton":
-                return self._triton_backward(spec, q, k, v, out, dout, lse, kept, order, kc, vc, h)
+                return self._triton_backward(
+                    spec, q, k, v, out, dout, lse, kept, order, kc, vc, h, p_byte
+                )
             keep = kept_to_block_mask(kept, B, H, N)
 
             # exact half: FA4's block-sparse backward with the FINAL out and the MERGED
@@ -309,8 +315,13 @@ class PisaBackend(CoupledBackend):
         kc: torch.Tensor,
         vc: torch.Tensor,
         h: torch.Tensor,
+        p_byte: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """The ``engine="triton"`` path: omni's ``(kc, vc, h)`` as ``(kc, vc / L, h)``."""
+        """The ``engine="triton"`` path: omni's ``(kc, vc, h)`` as ``(kc, vc / L, h)``.
+
+        ``p_byte`` goes through without a ``rowmax`` (none of the PiSA forwards keeps
+        one), so the Triton backend takes the byte grid relative to the merged lse.
+        """
         if self._triton is None:
             from nunchux.attnbwd.backends.pisa_triton import PisaTritonBackend  # noqa: PLC0415
 
@@ -331,6 +342,7 @@ class PisaBackend(CoupledBackend):
             kept=kept,
             order=order,
             chunk_stats=(kc, vbar, h.reshape(B * H, D, D)),
+            p_byte=p_byte,
         )
 
     @staticmethod
@@ -397,12 +409,12 @@ class PisaBackend(CoupledBackend):
         self, spec: AttnSpec, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kw: Any
     ) -> torch.Tensor:
         """Differentiable PiSA attention; the backward is this backend's own."""
-        unknown = set(kw) - {"density", "order", "kept", "protected_ranges", "engine"}
+        allowed = {"density", "order", "kept", "protected_ranges", "engine", "p_byte"}
+        unknown = set(kw) - allowed
         if unknown:
             raise TypeError(f"pisa attention does not take {sorted(unknown)}")
-        engine = str(kw.get("engine", "fa4"))
-        if engine not in ("fa4", "triton"):
-            raise ValueError(f"engine must be 'fa4' or 'triton', got {engine!r}")
+        engine, p_byte = str(kw.get("engine", "fa4")), bool(kw.get("p_byte", False))
+        _check_engine(engine, p_byte)  # fail at the forward call, not in the backward
         return _PisaFn.apply(
             q,
             k,
@@ -414,17 +426,27 @@ class PisaBackend(CoupledBackend):
             float(kw.get("density", 0.5)),
             tuple(kw.get("protected_ranges", ())),
             engine,
+            p_byte,
         )
+
+
+def _check_engine(engine: str, p_byte: bool) -> None:
+    """Validate the ``engine`` / ``p_byte`` combination."""
+    if engine not in ("fa4", "triton"):
+        raise ValueError(f"engine must be 'fa4' or 'triton', got {engine!r}")
+    if p_byte and engine != "triton":
+        raise ValueError("p_byte needs engine='triton'")
 
 
 class _PisaFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, kept, spec, backend, order, density, protected, engine):  # noqa: ANN001, ANN205, D102
+    def forward(ctx, q, k, v, kept, spec, backend, order, density, protected, engine, p_byte):  # noqa: ANN001, ANN205, D102
         out, lse, (kept, kc, vc, h) = backend.forward_with_state(
             spec, q, k, v, kept=kept, order=order, density=density, protected_ranges=protected
         )
         ctx.save_for_backward(q, k, v, out, lse, kept, kc, vc, h)
-        ctx.backend, ctx.spec, ctx.order, ctx.engine = backend, spec, order, engine
+        ctx.backend, ctx.spec, ctx.order = backend, spec, order
+        ctx.engine, ctx.p_byte = engine, p_byte
         return out
 
     @staticmethod
@@ -442,8 +464,9 @@ class _PisaFn(torch.autograd.Function):
             order=ctx.order,
             chunk_stats=(kc, vc, h),
             engine=ctx.engine,
+            p_byte=ctx.p_byte,
         )
-        return dq, dk, dv, None, None, None, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None, None, None, None
 
 
 def pisa_attention(
@@ -457,12 +480,14 @@ def pisa_attention(
     kept: torch.Tensor | None = None,
     protected_ranges: Sequence[tuple[int, int]] = (),
     engine: str = "fa4",
+    p_byte: bool = False,
 ) -> torch.Tensor:
     """Differentiable PiSA attention on ``[B, S, H, D]`` bf16 tensors.
 
     ``kept`` overrides the gate (tests share a keep set with the reference); otherwise
     the production gate selects at ``density``. ``engine`` picks the backward
-    (``"fa4"`` composite or ``"triton"`` fused). Equivalent to
+    (``"fa4"`` composite or ``"triton"`` fused); ``p_byte`` (Triton only) uses the
+    byte-estimated P in the exact half's ``dv`` product. Equivalent to
     ``attention(q, k, v, backend="pisa", ...)``.
     """
     from nunchux.attnbwd.api import attention  # noqa: PLC0415
@@ -478,4 +503,5 @@ def pisa_attention(
         kept=kept,
         protected_ranges=protected_ranges,
         engine=engine,
+        p_byte=p_byte,
     )

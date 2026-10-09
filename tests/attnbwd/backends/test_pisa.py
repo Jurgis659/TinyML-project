@@ -104,6 +104,83 @@ def test_decoupled_backward_matches_function():
         assert rel_l2(got, want) < 1e-3, lbl
 
 
+def test_p_byte_through_backend(log_metrics):
+    """``attention(backend="pisa", engine="triton", p_byte=True)`` reaches the Triton kernel
+    (its missing-``rowmax`` warning is the signature) and, on one forward state, changes
+    ``dv`` alone: ``dq``/``dk`` are bit-identical with ``p_byte`` on and off and ``dv`` moves
+    by the byte estimate (a few percent). The exact identity is pinned on the decoupled
+    backward with a shared state because omni folds ``h`` with fp32 atomics, so two
+    forwards of the same inputs agree only to rounding; the autograd path is checked
+    against that state at rounding distance."""
+    from nunchux.attnbwd.backends.pisa import PisaBackend
+    from nunchux.attnbwd.spec import AttnSpec
+
+    q, k, v, dout = make_qkv(B, 2091, H, D, device="cuda")
+    kept = _select(q, k, v, 0.5)
+
+    def fn(p_byte):
+        return grads_of(
+            lambda a, b, c: attention(
+                a, b, c, backend="pisa", kept=kept, order=2, engine="triton", p_byte=p_byte
+            ),
+            q,
+            k,
+            v,
+            dout,
+        )
+
+    off = fn(False)
+    with pytest.warns(UserWarning, match="rowmax"):
+        on = fn(True)
+
+    backend = PisaBackend()
+    spec = AttnSpec.from_tensors(q, k, v, extras={"kept": kept, "order": 2})
+    out, lse, (_kept, kc, vc, h) = backend.forward_with_state(spec, q, k, v, kept=kept, order=2)
+
+    def run(p_byte):
+        return backend.backward(
+            spec,
+            q,
+            k,
+            v,
+            out,
+            dout,
+            lse,
+            kept=kept,
+            order=2,
+            chunk_stats=(kc, vc, h),
+            engine="triton",
+            p_byte=p_byte,
+        )
+
+    dq0, dk0, dv0 = run(False)
+    with pytest.warns(UserWarning, match="rowmax"):
+        dq1, dk1, dv1 = run(True)
+    assert torch.equal(dq1, dq0), "dq must not depend on p_byte"
+    assert torch.equal(dk1, dk0), "dk must not depend on p_byte"
+    assert not torch.equal(dv1, dv0), "p_byte had no effect on dv"
+    m = log_metrics("p_byte dv on vs off (same state)", dv1, dv0)
+    assert m["rrmse"] < 5e-2, f"dv rrmse {m['rrmse']:.3e}"
+    for lbl, got, want in zip(LABELS[1:], on[1:], (dq1, dk1, dv1), strict=True):
+        assert rel_l2(got, want) < 1e-3, f"{lbl} (p_byte on): autograd vs decoupled"
+    for lbl, got, want in zip(LABELS[1:], off[1:], (dq0, dk0, dv0), strict=True):
+        assert rel_l2(got, want) < 1e-3, f"{lbl} (p_byte off): autograd vs decoupled"
+
+
+def test_p_byte_rejected_on_fa4():
+    """``p_byte`` needs the Triton engine: the composite path refuses it at the forward
+    call and in the decoupled backward."""
+    q, k, v, dout = make_qkv(B, 1024, H, D, device="cuda")
+    kept = _kept_all(1024, q.device)
+    with pytest.raises(ValueError, match="p_byte needs engine='triton'"):
+        attention(q, k, v, backend="pisa", kept=kept, p_byte=True)
+    with pytest.raises(ValueError, match="p_byte needs engine='triton'"):
+        attention(q, k, v, backend="pisa", kept=kept, engine="fa4", p_byte=True)
+    out, lse = torch.zeros_like(q), torch.zeros(B, H, 1024, device="cuda")
+    with pytest.raises(ValueError, match="p_byte needs engine='triton'"):
+        attention_backward(q, k, v, out, dout, lse, backend="pisa", kept=kept, p_byte=True)
+
+
 def test_backward_needs_kept():
     q, k, v, dout = make_qkv(B, 1024, H, D, device="cuda")
     out, lse = torch.zeros_like(q), torch.zeros(B, H, 1024, device="cuda")
