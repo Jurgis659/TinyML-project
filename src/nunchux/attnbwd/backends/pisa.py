@@ -261,7 +261,9 @@ class PisaBackend(CoupledBackend):
         """``(dq, dk, dv)`` from the forward's ``(out, lse)`` and its keep set.
 
         ``density`` and ``protected_ranges`` are accepted and ignored (the keep set is
-        already decided). Without ``chunk_stats`` the chunk statistics are recomputed.
+        already decided). Without ``chunk_stats`` the chunk statistics are recomputed
+        with omni's reduce kernel; with them (captured production tensors, say) neither
+        engine needs omni.
         ``engine="triton"`` hands the same tuple to :class:`.pisa_triton.PisaTritonBackend`;
         ``p_byte`` (that engine only) uses the byte-estimated P in the exact half's
         ``dv`` product, on a grid relative to the merged lse (no row max is available).
@@ -269,14 +271,14 @@ class PisaBackend(CoupledBackend):
         if kept is None:
             raise ValueError("the pisa backward needs the forward's keep set: pass kept=...")
         _check_engine(engine, p_byte)
-        kernels, _gate = _pisa_kernels()
         scale = spec.effective_scale
         with torch.no_grad():
             q, k, v, out, dout = (t.contiguous() for t in (q, k, v, out, dout))
             B, S, H, D = q.shape
             N, _Tq, _Sp = _geometry(S)
             kept = kept.to(device=q.device, dtype=torch.int32)
-            if chunk_stats is None:
+            if chunk_stats is None:  # omni's reduce kernel: the only omni call on this path
+                kernels, _gate = _pisa_kernels()
                 kc, vc, h, _bias = kernels.fused_chunk_reduce_nhd(k, v)
             else:
                 kc, vc, h = chunk_stats

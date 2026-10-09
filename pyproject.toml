@@ -47,6 +47,11 @@ dev = [
     "clang-format>=22.1.0",
     "pre-commit>=4.5.0",
 ]
+# Captured-tensor fixtures (tests/attnbwd/backends/test_pisa_fixtures.py). Kept out of
+# `dev` and of `make setup`: PyPI ships only abi3 safetensors wheels, which do not load on
+# 3.14t, so uv would build the Rust sdist; on this venv install nunchux's cp314t build the
+# way nunchux-omni does (safetensors 0.8.0 from the internal index) instead.
+fixtures = ["safetensors>=0.4"]
 # Needed in the venv for --no-build-isolation installs and editable auto-rebuild.
 build = [
     "scikit-build-core>=0.10",
