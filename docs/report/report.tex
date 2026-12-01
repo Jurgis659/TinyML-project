@@ -81,7 +81,7 @@ Nudging a value slightly often leaves an FP8 byte unchanged. A finite difference
 
 \secname{From a local derivative to a model experiment}
 \subname{Numerical fidelity and runtime}
-We asked two different numerical questions about every output and input gradient. First, did the GPU implement the rule we wrote? We compared it to the same method evaluated in FP64. Then we asked what the approximation changed by comparing it with ordinary dense FP64 attention. Both checks used the same BF16 inputs and upstream gradient. Relative RMS error is $\|X-R\|_2/\|R\|_2$ for candidate $X$ and reference $R$. Cosine similarity is $\langle X,R\rangle/(\|X\|_2\|R\|_2)$. A plain BF16 evaluation of the same rule gives the corresponding error floor. We repeated calls with the same seeds to see which tensors were bitwise stable. The inputs include ordinary random draws, deliberately peaked scores, and rotary-positioned activations captured from a pretrained Qwen-Image block.
+For each input we used two references. The first was our own VC rule evaluated in FP64. It let us check whether the GPU computed the intended output and the three gradients. The second was ordinary dense attention evaluated in FP64. It let us measure what changed when we chose the VC approximation. For instance, on activations from Qwen block 30 the VC output differed from dense attention by 3.20\%, even though the largest relative RMS error against the VC rule across all 20 systematic output and gradient comparisons was only 0.176\%. We held the BF16 inputs and upstream gradient fixed for both comparisons. Relative RMS error is $\|X-R\|_2/\|R\|_2$ for candidate $X$ and reference $R$. Cosine similarity is $\langle X,R\rangle/(\|X\|_2\|R\|_2)$. A plain BF16 evaluation of the same rule gives the corresponding error floor. We repeated calls with the same seeds to see which tensors were bitwise stable. The inputs include ordinary random draws, deliberately peaked scores, and rotary-positioned activations captured from a pretrained Qwen-Image block.
 
 We timed forward, backward, and a fresh forward plus backward in a single B200 process. A normal forward includes sorting, gating or packing where the method needs it. For backward alone we reused one saved forward graph. We synchronized around each wall-clock measurement and report the median after warmup. The memory figures come from the PyTorch CUDA allocator. Our Qwen training timer below also includes the optimizer, which is why its units describe a different workload.
 
@@ -122,7 +122,7 @@ The team's \href{https://github.com/Jurgis659/TinyML-project/pull/1}{implementat
 \source{6}{C.\ Wu et al., \emph{Qwen-Image Technical Report}, 2025}{https://arxiv.org/abs/2508.02324}
 \normalsize
 \vspace{.65em}
-\textbf{Acknowledgment.} We used AI assistance for drafting, implementation, and analysis.
+\textbf{Acknowledgment.} AI tools assisted with drafting, implementation and analysis. We used Deft Agent Mode to revise selected explanatory passages and checked its suggestions against the measurements.
 \clearpage\appendix
 \input{qwen-scaling}
 \secname{Independent SageBwd reconstruction}
