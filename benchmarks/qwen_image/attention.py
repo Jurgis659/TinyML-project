@@ -46,11 +46,11 @@ class QwenDispatch:
             # This phase is the initial training forward, after rotary embeddings and before any update.
             assert attn_mask is None, "The single prompt should already have its padding removed."
             positions = torch.linspace(0, key.shape[1] - 1, min(512, key.shape[1]), device=key.device).round().long()
-            fixture = {name: x.index_select(1, positions)[:, :, :4, :].detach().cpu().contiguous()
+            fixture = {name: x.detach().index_select(1, positions)[:, :, :4, :].cpu().contiguous()
                        for name, x in (("q", query), ("k", key), ("v", value))}
             fixture["metadata"] = dict(model="Qwen/Qwen-Image", model_revision=self.revision, layer=layer,
                                        step=0, sigma=self.fixture_sigma, unmasked_tokens=key.shape[1],
-                                       selected_indices=positions.cpu().tolist(), heads=[0, 1, 2, 3],
+                                       selected_indices=positions.cpu().tolist(), heads=list(range(min(key.shape[2], 4))),
                                        stream_order="text first, then image", method=self.method)
             torch.save(fixture, self.fixture_path)
             self.fixture_sigma = None
