@@ -20,8 +20,10 @@ Direct minimisation, the attention operands themselves are the unknowns:
   output of a hidden ``(q*, k*)``. Only ``dq`` and ``dk`` can lower this loss.
 
 Function fitting, the attention regressor of :mod:`common` (attention is the only path from
-``x`` to ``y``) trained with Adam on ``y = 2x - 1``, ``y = x^2 + x``, ``y = sin(3x) + 0.5x``
-and ``y = sin(2x) + cos(3x)``; the gate re-selects the keep set every step.
+``x`` to ``y``) trained with Adam on ``y = 2x - 1``, ``y = x^2 + x``, ``y = sin(3x) + 0.5x``,
+``y = sin(2x) + cos(3x)``, ``y = sin(x)`` and eight targets drawn from seeded generators
+(Fourier series, a cubic, tanh networks, piecewise-linear functions); the gate re-selects the
+keep set every step.
 
 Usage (either venv; ``pisa_triton`` is skipped where triton is missing)::
 
@@ -49,6 +51,7 @@ from torch import Tensor
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
     EXTRA_TASKS,
+    RANDOM_TASKS,
     TASKS,
     Config,
     draw_x,
@@ -66,7 +69,9 @@ ROOT = Path(__file__).resolve().parents[2]
 D = 128
 SCALE = 1.0 / math.sqrt(D)
 ORDER = 2
-ALL_TASKS = {**TASKS, **EXTRA_TASKS}
+ALL_TASKS = {**TASKS, **EXTRA_TASKS, **RANDOM_TASKS}
+FIT_TASKS = ("line", "quadratic", "curve", "trig", "sin", *RANDOM_TASKS)
+"""The targets :func:`run_all` fits, the seeded random ones last."""
 
 AttnFn = Callable[[Tensor, Tensor, Tensor, Tensor], Tensor]
 """``(q, k, v, kept) -> out``: PiSA attention on bf16 ``[B, S, H, D]`` operands."""
@@ -286,7 +291,7 @@ def run_all(steps_min: int = 200, steps_fit: int = 300) -> dict[str, Any]:
         "optimum": 0.0,
         "runs": runs,
     }
-    for task in ("line", "quadratic", "curve", "trig"):
+    for task in FIT_TASKS:
         report["fit"][task] = {
             "formula": ALL_TASKS[task],
             "runs": {vn: fit(a, task, gate, steps=steps_fit) for vn, a in attns.items()},

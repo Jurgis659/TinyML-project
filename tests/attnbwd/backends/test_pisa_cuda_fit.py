@@ -100,10 +100,14 @@ def test_pattern_matching_moves_through_dq_and_dk(problems, variant):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("variant", VARIANTS)
-@pytest.mark.parametrize("task", ["line", "quadratic", "curve", "trig"])
+@pytest.mark.parametrize(
+    "task", ["line", "quadratic", "curve", "trig", "sin", "fourier1", "tanh0", "pwl1"]
+)
 def test_regressor_fits(problems, task, variant):
     """300 Adam steps of the attention regressor (PiSA at density 0.5, the gate re-selecting
-    every step): held-out R^2 above 0.995 and a loss curve close to the exact-gradient run."""
+    every step) on the named targets and on one seeded random target of each family (Fourier
+    series, tanh network, piecewise-linear): held-out R^2 above 0.995 and a loss curve close
+    to the exact-gradient run."""
     gate = problems.load_gate()
     truth = problems.fit(problems.truth_attention, task, gate)
     cuda = problems.fit(_kernel(problems, variant), task, gate)

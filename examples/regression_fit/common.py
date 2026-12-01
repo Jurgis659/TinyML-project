@@ -34,8 +34,24 @@ AttnFn = Callable[[Tensor, Tensor, Tensor], Tensor]
 TASKS: dict[str, str] = {"line": "y = 2x - 1", "curve": "y = sin(3x) + 0.5x"}
 """The two regression targets; a run fits one of them on every batch row."""
 
-EXTRA_TASKS: dict[str, str] = {"quadratic": "y = x^2 + x", "trig": "y = sin(2x) + cos(3x)"}
+EXTRA_TASKS: dict[str, str] = {
+    "quadratic": "y = x^2 + x",
+    "trig": "y = sin(2x) + cos(3x)",
+    "sin": "y = sin(x)",
+}
 """Further targets :func:`target` knows (not part of the saved problem file)."""
+
+RANDOM_TASKS: dict[str, str] = {
+    "fourier0": "random Fourier series, 5 terms (seed 0)",
+    "fourier1": "random Fourier series, 5 terms (seed 1)",
+    "fourier2": "random Fourier series, 5 terms (seed 2)",
+    "cubic0": "random cubic (seed 0)",
+    "tanh0": "random tanh network, 16 units (seed 0)",
+    "tanh1": "random tanh network, 16 units (seed 1)",
+    "pwl0": "random piecewise-linear, 8 pieces on [-2, 2] (seed 0)",
+    "pwl1": "random piecewise-linear, 8 pieces on [-2, 2] (seed 1)",
+}
+"""Targets whose coefficients come from a seeded generator: family name, then the seed."""
 
 
 @dataclass(frozen=True)
@@ -67,7 +83,38 @@ def target(x: Tensor, task: str) -> Tensor:
         return x * x + x
     if task == "trig":
         return torch.sin(2.0 * x) + torch.cos(3.0 * x)
-    raise ValueError(f"unknown task {task!r}; choose from {sorted({**TASKS, **EXTRA_TASKS})}")
+    if task == "sin":
+        return torch.sin(x)
+    if task in RANDOM_TASKS:
+        return _random_target(x, task)
+    known = sorted({**TASKS, **EXTRA_TASKS, **RANDOM_TASKS})
+    raise ValueError(f"unknown task {task!r}; choose from {known}")
+
+
+def _random_target(x: Tensor, task: str) -> Tensor:
+    """A target of :data:`RANDOM_TASKS`; the coefficients are redrawn from the seed each call."""
+    kind = task.rstrip("0123456789")
+    g = torch.Generator().manual_seed(int(task[len(kind) :]))
+    if kind == "fourier":  # five sinusoids, amplitudes falling as 1 / m, frequencies in [0.5, 4]
+        amp = torch.randn(5, generator=g) / torch.arange(1, 6)
+        freq = 0.5 + 3.5 * torch.rand(5, generator=g)
+        phase = 2.0 * math.pi * torch.rand(5, generator=g)
+        amp, freq, phase = (t.to(x.device) for t in (amp, freq, phase))
+        return (amp * torch.sin(x.unsqueeze(-1) * freq + phase)).sum(-1)
+    if kind == "cubic":
+        c = torch.randn(4, generator=g).tolist()
+        return c[0] + c[1] * x + 0.5 * c[2] * x * x + 0.2 * c[3] * x**3
+    if kind == "tanh":  # one hidden layer of 16 tanh units
+        w1 = (2.0 * torch.randn(16, generator=g)).to(x.device)
+        b1 = torch.randn(16, generator=g).to(x.device)
+        w2 = (torch.randn(16, generator=g) / 4).to(x.device)
+        return (torch.tanh(x.unsqueeze(-1) * w1 + b1) * w2).sum(-1)
+    if kind == "pwl":  # nine random values at the knots -2, -1.5, .., 2, joined by lines
+        vals = torch.randn(9, generator=g).to(x.device)
+        cell = torch.clamp(((x + 2.0) / 0.5).floor().long(), 0, 7)
+        t = (x + 2.0) / 0.5 - cell
+        return vals[cell] * (1.0 - t) + vals[cell + 1] * t
+    raise ValueError(f"unknown random task {task!r}")
 
 
 def draw_x(cfg: Config, g: torch.Generator) -> Tensor:

@@ -63,7 +63,9 @@ two-pass and its single-pass variant) and through the Triton kernels and the fp3
 autograd gradient of the same function, from the same start: direct minimisation of `mean(o^2 + o)`, `mean(sin o)` and
 `mean(cos 2o + o^2/2)` over the attention operands (known optima -1/4, -1, -0.0202), a
 pattern-matching problem that only `dq` / `dk` can solve, and fits of `2x - 1`,
-`x^2 + x`, `sin(3x) + 0.5x` and `sin(2x) + cos(3x)` with the regressor above.
+`x^2 + x`, `sin(3x) + 0.5x`, `sin(2x) + cos(3x)`, `sin(x)` and eight targets whose
+coefficients come from seeded generators (three Fourier series of five terms, a cubic, two
+tanh networks of 16 units, two piecewise-linear functions) with the regressor above.
 
 ```bash
 make pisa-cuda
@@ -72,7 +74,12 @@ CUDA_VISIBLE_DEVICES=0 PYTHON_GIL=0 PYTHONPATH=src ~/nunchux-omni/.venv/bin/pyth
 ```
 
 Result of 2026-12-01 on a B300, the same for both variants: the three minimisations end
-at -0.24999, -1.00000 and -0.0202; the pattern problem goes from 2.013 to 0.655 (exact
-gradient: 0.654); every fit reaches held-out R^2 of 0.999 or better, with loss curves
-within 8% of the exact-gradient run (the Triton kernels: the same).
-`tests/attnbwd/backends/test_pisa_cuda_fit.py` asserts these for both variants.
+at -0.24999, -0.99999 and -0.0202; the pattern problem goes from 2.013 to 0.655 (exact
+gradient: 0.654). After 300 steps the five named fits reach held-out R^2 of 0.999 or
+better and the random targets 0.996 to 0.9994, in every case the R^2 of the
+exact-gradient run to four decimals (the lowest, a tanh network: 0.99615 against
+0.99614), with loss curves within 10% of that run; after 600 steps every fit is at 0.998
+or better and the curves stay within 17% (the Triton kernels: the same).
+`tests/attnbwd/backends/test_pisa_cuda_fit.py` asserts the minimisations and, for the
+four original targets, `sin(x)` and one target of each random family, the fits, for both
+variants.
