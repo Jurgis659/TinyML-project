@@ -44,3 +44,16 @@ done
 ```
 
 Repeat with `--backend fa4` and separate output paths. Compute speedup as one-rank wall time divided by the wall time at the chosen rank count for the same backend. B200 scaling results are pending.
+
+### Run the sweep on Modal
+
+Select the authorized workspace in your Modal CLI before launching. From a clean checkout with the Modal SDK installed, run the following from the repository root. Each invocation starts a billable remote job.
+
+```sh
+python benchmarks/one_image/modal_scaling.py --methods fa4 --output /tmp/modal-fa4
+python benchmarks/one_image/modal_scaling.py --methods fa4 pisa-single --output /tmp/modal-comparison
+```
+
+The first command uploads the independent FA4 experiment files. The second also builds the PiSA library from an explicit allowlist in Git commit `613e89a0423065335070ddf2260136567f2556e3`. Use that option only in a workspace authorized to receive the team code. The pinned commit must be present in local Git history. A previously verified archive may also be supplied with `--pisa-archive`.
+
+The default sweep reserves one eight-B200 container and measures 1, 2, 4 and 8 ranks in sequence. Allow up to 1,800 seconds for the GPU function, or set `--timeout-seconds` between 60 and 1,800. For a short one-GPU hardware check use `--allocated 1 --workers 1 --steps 2 --timeout-seconds 300`. Supply a new local output directory for each attempt. The local `run.json` records the run ID and Modal volume name. Per-configuration results and logs are committed to the volume as each command finishes, and successful results are copied locally.
