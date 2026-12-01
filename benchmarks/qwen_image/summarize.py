@@ -95,6 +95,8 @@ def report(records, out):
     summary = []
     excursions = {}
     base = records["fa2"][1]["average_last_20_loss"]
+    paired_fa2 = np.array([r["loss"] for r in records["fa2"][2]])
+    assert np.all(paired_fa2 > 0)
     for method, label in METHODS.items():
         _, result, rows = records[method]
         loss = np.array([r["loss"] for r in rows])
@@ -105,7 +107,11 @@ def report(records, out):
             line, = ax.plot(x[window-1:], smooth, label=label)
             ax.plot(x, loss, color=line.get_color(), alpha=.12, linewidth=.5)
         excursions[method] = loss_excursions(loss)
-        summary.append(dict(method=label, loss_excursion_count=len(excursions[method]), mean_final_20_loss=result["average_last_20_loss"],
+        ratios = loss / paired_fa2
+        summary.append(dict(method=label, loss_excursion_count=len(excursions[method]),
+                            steps_over_3x_matched_fa2=int((ratios > 3).sum()),
+                            median_step_loss_ratio_to_matched_fa2=float(np.median(ratios)),
+                            mean_final_20_loss=result["average_last_20_loss"],
                             final_20_relative_to_fa2=result["average_last_20_loss"]/base,
                             worst_loss=float(loss.max()), final_image_psnr_db=result["samples"][-1]["psnr_db"],
                             final_image_mae=result["samples"][-1]["mae"], training_seconds=result["training_seconds"],
@@ -134,6 +140,23 @@ def report(records, out):
             if row==0: ax.set_title("Target" if col==0 else f"Step {steps[col-1]}")
             if col==0: ax.set_ylabel(label)
     fig.savefig(out/"fixed-seed-samples.png",dpi=125)
+    plt.close(fig)
+    fig, panels = plt.subplots(2, 3, figsize=(9.2, 6.0), constrained_layout=True)
+    axes_final = panels.ravel()
+    with Image.open(records["fa2"][0] / "target.png") as image:
+        axes_final[0].imshow(image)
+    axes_final[0].set_title("Target")
+    for axis, (method,label) in zip(axes_final[1:], METHODS.items()):
+        path, result, _ = records[method]
+        final = result["samples"][-1]
+        with Image.open(path / f"sample-{final['step']:05}.png") as image:
+            axis.imshow(image)
+        axis.set_title(f"{label} · {final['psnr_db']:.2f} dB")
+    for axis in axes_final:
+        axis.set_axis_off()
+    axes_final[-1].text(.05,.5, f"Qwen-Image 20.4B\n1 matched prompt / target\n{config['requested_steps']:,} optimizer steps\nFixed sampling seed {config['fixed_sampling_seed']}",
+                         transform=axes_final[-1].transAxes, ha="left", va="center", fontsize=13, linespacing=1.6)
+    fig.savefig(out / "final-samples.png",dpi=150)
     plt.close(fig)
     with (out/"summary.csv").open("w",newline="") as f:
         writer=csv.DictWriter(f,fieldnames=summary[0])
