@@ -13,13 +13,21 @@ from .toys import TASK_NAMES, fit
 
 def store(path, data):
     payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
-        f.write(payload)
-        tmp = Path(f.name)
-    try:
-        os.link(tmp, path)  # Atomic publication, no overwriting a user or concurrent job.
-    finally:
-        tmp.unlink()
+    # Modal Volumes implement exclusive create and rename, but do not support hard links.
+    lock = path.with_suffix(".lock")
+    with lock.open("x"):
+        try:
+            if path.exists():
+                raise FileExistsError(path)
+            with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+                f.write(payload)
+                tmp = Path(f.name)
+            try:
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        finally:
+            lock.unlink()
     print(f"saved {path.name}", flush=True)
 
 
