@@ -43,3 +43,5 @@ MPLBACKEND=Agg python -m benchmarks.study_evaluation.summarize results \
 ```
 
 The summarizer imports published measurements only and checks comparable hardware, software, seeds, initial weights and held-out targets where applicable. It writes CSV tables for all supplied phases and generates figures for toy loss and timing. Its ten-step loss bins smooth the scatter from fresh sample locations. Nominal keep rates apply to sparse methods. Dense methods have a single row per sequence length.
+
+Each JSON is serialized before publication. A sibling exclusive lock protects the final rename from concurrent writers. An interrupted process can leave a `.lock` file but cannot publish a partial JSON file. Confirm the original process is terminal before recovering a stale lock or choosing a new output directory.
