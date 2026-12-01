@@ -1,0 +1,115 @@
+"""Build the offline explorer from measured B200 artifacts and matched Qwen checkpoints."""
+import argparse
+import base64
+import io
+import json
+from pathlib import Path
+import sys
+
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from benchmarks.study_evaluation import summarize as sweep
+from benchmarks.qwen_image import summarize as qwen
+
+
+def photo(path):
+    with Image.open(path) as opened:
+        image = opened.convert("RGB")
+        image.thumbnail((360, 360), Image.Resampling.LANCZOS)
+        output = io.BytesIO()
+        image.save(output, "JPEG", quality=87, optimize=True)
+    return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def preflight():
+    source = json.loads((ROOT / "docs/evidence/vc-training-preflight-b200.json").read_text())
+    assert source["pass"] and source["gpu"] == "NVIDIA B200"
+    rows = []
+    for case in source["cases"]:
+        _, q, k, h, d = case["B_NQ_NK_H_D"]
+        rows.append(dict(method="VC prototype", case=f"Preflight · {case['case']}", seq=f"{q} Q / {k} K", heads=h,
+                         width=d, keep=1, notes="Preflight against the VC surrogate. Dense-reference errors were not collected for this check.",
+                         tensors=[dict(name=key, error=v["against_fp64_surrogate"]["rrmse"],
+                                       floor=v["bf16_reference_against_fp64"]["rrmse"], dense=None,
+                                       cosine=v["against_fp64_surrogate"]["cosine"], repeat=v["repeat_bitwise_identical"])
+                                  for key, v in case["metrics"].items()]))
+    return rows
+
+
+def checked_rows(roots):
+    numeric = sweep.read_rows(roots, "numerics", "NVIDIA B200")
+    timed = sweep.read_rows(roots, "timing", "NVIDIA B200")
+    fitted = sweep.read_rows(roots, "toy", "NVIDIA B200")
+    # Reuse the report's duplicate-configuration, common-settings and matched-initialization checks.
+    sweep.numeric_table(numeric)
+    sweep.timing_table(timed)
+    toy_summary = sweep.toy_table(fitted)
+    checks = preflight()
+    for r in numeric:
+        _, n, h, d = r["shape_bshd"]
+        src = r["input_source"]
+        scenario = src.get("case", "captured")
+        note = "Fixed-method FP64 surrogate and dense FP64 attention use the same input and upstream gradient."
+        if scenario == "captured":
+            m = src["metadata"]
+            note += f" Captured from {m['model']} at block {m['layer']}, before optimizer update {m['step'] + 1}, using {sweep.METHOD_NAMES[m['method']]}."
+        checks.append(dict(method=sweep.METHOD_NAMES[r["method"]], case=scenario, seq=str(n), heads=h, width=d,
+                           keep=r["keep_fraction"], notes=note,
+                           tensors=[dict(name=key, error=v["kernel_vs_surrogate_fp64"]["rrmse"],
+                                         floor=v["plain_bf16_vs_surrogate_fp64"]["rrmse"],
+                                         dense=v["kernel_vs_dense_fp64"]["rrmse"], cosine=v["kernel_vs_surrogate_fp64"]["cosine"],
+                                         repeat=v["two_automatic_runs_bitwise_equal"]) for key,v in r["comparisons"].items()]))
+    timings = []
+    for r in timed:
+        for phase, t in r["timing"].items():
+            timings.append(dict(method=sweep.METHOD_NAMES[r["method"]], seq=r["shape_bshd"][1], keep=r["keep_fraction"],
+                                heads=r["shape_bshd"][2], width=r["shape_bshd"][3], phase=phase, us=t["median_us"],
+                                mib=t["pytorch_peak_allocated_bytes"]/2**20, reps=r["repetitions"], warm=r["warmup"]))
+    toys = []
+    for r, summary in zip(fitted, toy_summary, strict=True):
+        toys.append(dict(method=summary["method"], task=r["formula"], held=summary["held_out_R2"],
+                         step=summary["mean_ms_per_step"], steps=r["steps"], xs=r["x_eval"], target=r["target_eval"],
+                         fitted=r["prediction_eval"] if "prediction_eval" in r else r["pred_eval"]))
+    return checks, timings, toys
+
+
+def qwen_samples(paths):
+    if not paths:
+        return {}
+    matched = qwen.load(paths)
+    return {qwen.METHODS[name]: [dict(step=v["step"], psnr=v["psnr_db"],
+                                      photo=photo(folder / f"sample-{v['step']:05}.png"))
+                                 for v in result["samples"]]
+            for name, (folder, result, _) in matched.items()}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--data", type=Path, action="append", help="An audited study JSON directory; repeat as needed")
+    p.add_argument("--qwen-runs", type=Path, nargs=4, help="Four completed paired run directories with all PNGs and losses")
+    p.add_argument("--output", type=Path, default=Path(__file__).with_name("index.html"))
+    args = p.parse_args()
+    roots = args.data or [ROOT / "benchmarks/results/proposal-study"]
+    checks, timings, toys = checked_rows(roots)
+    sites = {}
+    for path in sorted((ROOT / "benchmarks/one_image/scaling-runs").glob("*/measurements.json")):
+        cfg = json.loads(path.read_text())
+        assert cfg["single_host"] and cfg["hardware"] == "NVIDIA B200"
+        sites[path.parent.name] = [{k: r.get(k) for k in ("backend","gpu_count","milliseconds_per_step","speedup")}
+                                   for r in cfg["rows"]]
+    payload = dict(checks=checks, timings=timings, toys=toys, scaling=sites,
+                   target=photo(ROOT / "benchmarks/qwen_study_inputs/target.png"),
+                   prompt=(ROOT / "benchmarks/qwen_study_inputs/prompt.txt").read_text().strip(),
+                   samples=qwen_samples(args.qwen_runs))
+    template = Path(__file__).with_name("template.html").read_text()
+    assert template.count("__EVIDENCE__") == 1
+    result = template.replace("__EVIDENCE__", json.dumps(payload,separators=(",",":"),allow_nan=False).replace("<","\\u003c"))
+    args.output.write_text(result)
+    print(f"Built {args.output} with {len(checks)} numerical configurations, {len(timings)} timing records, "
+          f"{len(toys)} fitted functions and {len(payload['samples'])} Qwen methods.")
+
+
+if __name__ == "__main__":
+    main()
