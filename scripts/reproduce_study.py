@@ -89,7 +89,8 @@ def full(args, out, run, env):
         run([*train, "--method", method, "--steps", "1000", "--checkpoints",
              "0", "1", "100", "250", "500", "750", "1000", "--sample-steps", "25", "--rank", "16",
              "--lr", "0.0001", "--seed", "22026", "--density", "0.25", "--output", qwen / method])
-    fixture = qwen / "fa2/qkv.pt"
+    # The published captured-activation sweep uses layer 30 from the sparse-FA4 arm, before its first update.
+    fixture = qwen / "sparse-fa4/qkv.pt"
     run([*sweep, "numerics", "--methods", *PROPOSAL, "--cases", "captured", "--fixture", fixture,
          "--densities", "0.25", "0.5", "--output", study / "captured/raw"])
     run([python, "benchmarks/proposal_vc_ablation.py", "--captured", fixture,
