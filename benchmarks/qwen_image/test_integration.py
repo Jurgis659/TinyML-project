@@ -37,7 +37,7 @@ class TestQwenIntegration(unittest.TestCase):
         hidden = torch.randn(1, 4, 64, dtype=torch.bfloat16)
         text = torch.randn(1, 3, 128, dtype=torch.bfloat16)
         kwargs = dict(hidden_states=hidden, timestep=torch.tensor([.4],dtype=torch.bfloat16),
-                      encoder_hidden_states=text, encoder_hidden_states_mask=torch.tensor([[True,False,True]]),
+                      encoder_hidden_states=text, encoder_hidden_states_mask=None,
                       img_shapes=[[(1,2,2)]], return_dict=False)
         with torch.no_grad():
             expected = tr(**kwargs)[0]
@@ -46,6 +46,7 @@ class TestQwenIntegration(unittest.TestCase):
         opt = torch.optim.AdamW(params, lr=.001)
         with tempfile.TemporaryDirectory() as tmp:
             dispatch = QwenDispatch("fake-cpu-oracle",.25,Path(tmp)/"capture.pt","random-miniature",2)
+            dispatch.fixture_sigma = .4
             with patch("attention.apply_method", dense_oracle), route_qwen_attention(tr,dispatch):
                 observed = tr(**kwargs)[0]
                 torch.testing.assert_close(observed, expected, rtol=.02, atol=.02)
@@ -54,6 +55,9 @@ class TestQwenIntegration(unittest.TestCase):
                 self.assertTrue(all(p.grad is not None and p.grad.isfinite().all() for p in params))
                 opt.step()
                 self.assertGreaterEqual(dispatch.calls,4)
+                capture = torch.load(dispatch.fixture_path, weights_only=True)
+                self.assertEqual(capture["metadata"]["layer"], 1)
+                self.assertFalse(capture["q"].requires_grad)
 
 
 if __name__ == "__main__":
