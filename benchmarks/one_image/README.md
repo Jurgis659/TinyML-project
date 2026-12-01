@@ -43,7 +43,7 @@ do
 done
 ```
 
-Repeat with `--backend fa4` and separate output paths. Compute speedup as one-rank wall time divided by the wall time at the chosen rank count for the same backend. B200 scaling results are pending.
+Repeat with `--backend fa4` and separate output paths. Compute speedup as one-rank wall time divided by the wall time at the chosen rank count for the same backend. The [complete eight-B200 host results](scaling-runs/eight-b200-host/README.md) report 1, 2, 4 and 8 ranks for both methods. At eight ranks, dense FA4 took 3.00 ms per full step (2.25× its one-rank speed) and PiSA took 5.85 ms (4.38×).
 
 ### Run the sweep on Modal
 

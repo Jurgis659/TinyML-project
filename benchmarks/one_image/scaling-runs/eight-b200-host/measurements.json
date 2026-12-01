@@ -1,0 +1,86 @@
+{
+  "hardware": "NVIDIA B200",
+  "single_host": true,
+  "torch": "2.14.0+cu130",
+  "training_steps": 1000,
+  "warmup_passes": 3,
+  "seed": 22026,
+  "global_microbatches": 8,
+  "queries_per_microbatch": 512,
+  "head_width": 128,
+  "attention_dtype": "bfloat16",
+  "rows": [
+    {
+      "backend": "fa4",
+      "gpu_count": 1,
+      "milliseconds_per_step": 6.758291359000005,
+      "speedup": 1.0,
+      "pixel_queries_per_second": 606070.3486163502,
+      "training_psnr_db": 45.37429401974214,
+      "held_out_psnr_db": 18.460415090866192
+    },
+    {
+      "backend": "fa4",
+      "gpu_count": 2,
+      "milliseconds_per_step": 9.442774541000006,
+      "speedup": 0.7157103380638685,
+      "pixel_queries_per_second": 433770.81409869465,
+      "training_psnr_db": 46.33835745487981,
+      "held_out_psnr_db": 18.480010294293564
+    },
+    {
+      "backend": "fa4",
+      "gpu_count": 4,
+      "milliseconds_per_step": 3.680794337000009,
+      "speedup": 1.8360958913309664,
+      "pixel_queries_per_second": 1112803.276952007,
+      "training_psnr_db": 45.95012254992804,
+      "held_out_psnr_db": 18.492370375192095
+    },
+    {
+      "backend": "fa4",
+      "gpu_count": 8,
+      "milliseconds_per_step": 3.003194506,
+      "speedup": 2.250367515489856,
+      "pixel_queries_per_second": 1363881.024627847,
+      "training_psnr_db": 45.98405535251927,
+      "held_out_psnr_db": 18.494361414295383
+    },
+    {
+      "backend": "pisa-single",
+      "gpu_count": 1,
+      "milliseconds_per_step": 25.614719897,
+      "speedup": 1.0,
+      "pixel_queries_per_second": 159908.0535126103,
+      "training_psnr_db": 20.949156963157613,
+      "held_out_psnr_db": 17.232305766532235
+    },
+    {
+      "backend": "pisa-single",
+      "gpu_count": 2,
+      "milliseconds_per_step": 14.445517876999986,
+      "speedup": 1.7731949878919544,
+      "pixel_queries_per_second": 283548.159012119,
+      "training_psnr_db": 20.90468509070639,
+      "held_out_psnr_db": 17.187938858641655
+    },
+    {
+      "backend": "pisa-single",
+      "gpu_count": 4,
+      "milliseconds_per_step": 8.726322355000008,
+      "speedup": 2.935339637358604,
+      "pixel_queries_per_second": 469384.44780842576,
+      "training_psnr_db": 20.904005180429095,
+      "held_out_psnr_db": 17.166174433118666
+    },
+    {
+      "backend": "pisa-single",
+      "gpu_count": 8,
+      "milliseconds_per_step": 5.849031497999987,
+      "speedup": 4.3793096183117965,
+      "pixel_queries_per_second": 700286.8767932917,
+      "training_psnr_db": 20.898069330150197,
+      "held_out_psnr_db": 17.16333366247769
+    }
+  ]
+}
