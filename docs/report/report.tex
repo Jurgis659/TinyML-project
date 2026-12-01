@@ -120,6 +120,7 @@ PYTHONPATH=src:tests python benchmarks/proposal_vc_preflight.py \
 \vspace{.65em}
 \textbf{Acknowledgment.} We used AI assistance for drafting, implementation, and analysis.
 \clearpage\appendix
+\input{qwen-scaling}
 \secname{Independent SageBwd reconstruction}
 We separately reconstructed Algorithms 1 and 2 of SageBwd [5]. The published rule quantizes six matrix products to INT8. The score-gradient precursor $dP=dO\,V^\top$ retains higher precision. We implement the quantized products directly and compare against an independent explicit oracle using the same quantization choices. Short tails, ordinary inputs, sharply peaked scores and zero-valued inputs exercise both FP16 and BF16 storage. The increased error against dense attention in some cases is a consequence of the low-bit rule and warrants a separate training-quality measurement.
 \input{sagechecks}

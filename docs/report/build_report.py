@@ -206,6 +206,56 @@ def load_sweeps(folders: Sequence[Path]) -> list[dict[str, Any]]:
     return list(records.values())
 
 
+def qwen_scaling(work: Path) -> None:
+    packets = [
+        read(p)
+        for p in sorted(
+            (ROOT / "benchmarks/results/proposal-study/qwen-fsdp").glob("*/measurements.json")
+        )
+    ]
+    if not packets:
+        emit(work, "qwen-scaling", "")
+        return
+    rows = []
+    for packet in packets:
+        cfg = packet["workload"]
+        assert (
+            packet["hardware"].split(",")[0] == "NVIDIA B200" and cfg["global_microbatches"] == 8
+        )
+        for r in packet["rows"]:
+            speed = r["same_host_speedup"]
+            rows.append(
+                [
+                    packet["allocated_gpus"],
+                    LABEL[r["method"]],
+                    r["workers"],
+                    f"{r['milliseconds_per_step']:.1f}",
+                    f"{r['examples_per_second']:.2f}",
+                    f"{r['peak_cuda_bytes_max_rank'] / 2**30:.2f}",
+                    f"{speed:.2f}$\\times$" if speed is not None else "---",
+                ]
+            )
+    rows.sort(key=lambda r: (r[0], r[1], r[2]))
+    status = (
+        "The eight-GPU result remained pending when this report was rendered."
+        if max(r[2] for r in rows) < 8
+        else "The table includes completed eight-GPU measurements."
+    )
+    emit(
+        work,
+        "qwen-scaling",
+        r"\secname{Pretrained Qwen-Image throughput at fixed work}"
+        + "\n"
+        + f"The separate throughput study shards the frozen pretrained transformer parameters by block and replicates the FP32 LoRA weights, with one adapter-gradient reduction per optimizer update. Every global update processes the same eight seeded noise/timestep examples of the target image. We time {cfg['timed_steps']} complete optimizer updates after {cfg['warmup_optimizer_steps']} warmup updates and use the maximum rank wall time. Checkpoint sampling is excluded. "
+        + status
+        + "\n"
+        + table(
+            ["Host GPUs", "Method", "Ranks", "ms/update", "Ex./s", "GiB/rank", "Speedup"], rows
+        )
+        + r"\figcap{Peak CUDA allocation is the maximum across ranks. Speedup compares each method to one rank on the same host. This workload measures the pretrained transformer. The separate coordinate-network pilot below uses a much smaller model.}",
+    )
+
+
 def kernel_checks(work: Path) -> None:
     vc_check = read(ROOT / "docs/evidence/vc-training-preflight-b200.json")
     assert vc_check["pass"] and "B200" in vc_check["gpu"]
@@ -486,7 +536,7 @@ def toy_table(work: Path, records: list[dict[str, Any]]) -> list[str]:
                 ]
             )
     fig, axes = plt.subplots(
-        2, 2, figsize=(7.0, 4.45), layout="constrained", sharex=True, sharey=False
+        2, 2, figsize=(7.0, 3.65), layout="constrained", sharex=True, sharey=False
     )
     for ax, task in zip(axes.flat, tasks, strict=True):
         for method in ("fp32", *CORE):
@@ -525,10 +575,9 @@ def toy_table(work: Path, records: list[dict[str, Any]]) -> list[str]:
         r"\newpage\secname{Four regression problems}",
         r"The targets were $2x-1$, $x^2+x$, $\sin(3x)+0.5x$, and $\sin(2x)+\cos(3x)$ on $[-2,2]$. Each of 250 steps used 512 freshly drawn points. Warmup used three backward passes without updates.",
         table(["Method", "Line", "Quadratic", "Curve", "Trig", "ms/step"], summary),
-        r"\figcap{Held-out $R^2$ by task. The final column averages full-step latency across the measured tasks.}",
+        r"\figcap{Held-out $R^2$ by task. The final column averages full-step latency across the measured tasks. Curves below use a ten-step rolling mean of training loss.}",
         trial_summary,
         r"\includegraphics[width=\linewidth]{toys.pdf}",
-        r"\figcap{Rolling mean training loss over ten steps. Each step receives a fresh draw of inputs.}",
     ]
 
 
@@ -545,6 +594,13 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
         rows = list(csv.DictReader(stream))
     assert len(rows) == 4 and len({r["method"] for r in rows}) == 4
     cfg = read(folder / "matched-inputs.json")
+    checkpoints = read(folder / "checkpoint-image-scores.json")
+    steps = cfg["checkpoint_steps"]
+    sampled = []
+    for method in CORE:
+        samples = checkpoints[method]
+        assert [s["step"] for s in samples] == steps
+        sampled.append([LABEL[method], *[f"{s['psnr_db']:.2f}" for s in samples]])
     for name in expected[:2]:
         (work / name).write_bytes((folder / name).read_bytes())
     vals = [
@@ -567,8 +623,9 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
         r"\includegraphics[width=\linewidth]{loss-curves.png}",
         r"\figcap{Identical scheduled noise across arms. Faint traces show individual steps and solid curves show the rolling mean.}",
         r"\subname{Fixed-seed Qwen-Image samples}",
-        r"\begin{center}\includegraphics[width=\linewidth]{final-samples.png}\end{center}",
-        r"\figcap{Final decoded samples and the original target image. A single sampling seed and shared scheduler settings are used across methods. The repository provides the corresponding seven-checkpoint contact sheet.}",
+        table(["Method", *[str(n) for n in steps]], sampled),
+        r"\figcap{Target PSNR in dB at each saved optimizer step. At step zero each attention operator already runs during sampling. PiSA's slow improvement to 11.01 dB and its persistently high matched-step losses indicate poor target reconstruction under this schedule.}",
+        r"\noindent\begin{minipage}{\linewidth}\centering\includegraphics[width=\linewidth]{final-samples.png}\par\raggedright\figcap{Final decoded samples and the original target image. A single sampling seed and shared scheduler settings are used across methods. The repository provides the seven-checkpoint contact sheet.}\end{minipage}\par",
     ]
 
 
@@ -610,6 +667,7 @@ def main() -> None:
         shutil.copyfile(HERE / "contributions.tex", work / "contributions.tex")
         shutil.copyfile(ROOT / "benchmarks/qwen_study_inputs/target.png", work / "qwen-target.png")
         pilot(work)
+        qwen_scaling(work)
         kernel_checks(work)
         stage = "PROJECT REPORT" if args.final else "WORKING VERSION"
         emit(work, "stage", r"\newcommand{\reportstage}{" + stage + "}")
