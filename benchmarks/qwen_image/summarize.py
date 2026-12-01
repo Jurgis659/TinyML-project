@@ -1,0 +1,95 @@
+"""Verify the matched four-way Qwen-Image experiment and render loss and image comparisons from measured outputs."""
+import argparse
+import csv
+import json
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+from PIL import Image
+
+
+METHODS = {"fa2": "Dense FA2", "sparse-fa4": "Sparse (FA4)", "pisa-fa4": "PiSA (FA4)", "vc": "VC-Attention"}
+MATCH = ("model", "revision", "seed", "target_sha256", "prompt", "trainable_parameters", "lora_rank",
+         "learning_rate", "sparse_density", "init_sha256", "clean_sha256", "conditioning_sha256", "text_tokens",
+         "image_tokens", "target_size", "requested_steps", "checkpoint_steps", "sample_steps", "fixed_sampling_seed",
+         "optimizer", "gradient_clip_norm", "noise_schedule", "torch", "hardware")
+
+
+def load(paths):
+    records = {}
+    for path in paths:
+        result = json.loads((path / "results.json").read_text())
+        config = result["config"]
+        method = config["method"]
+        assert method in METHODS and method not in records
+        rows = [json.loads(line) for line in (path / "loss.jsonl").read_text().splitlines()]
+        assert len(rows) == result["completed_steps"] == config["requested_steps"]
+        assert [r["step"] for r in rows] == list(range(1,len(rows)+1))
+        assert all(np.isfinite(r["loss"]) and r["backend_calls_forward"] == 60 for r in rows)
+        assert all(b["elapsed_training_seconds"] > a["elapsed_training_seconds"] for a,b in zip(rows,rows[1:]))
+        assert all((path / f"sample-{s['step']:05}.png").is_file() for s in result["samples"])
+        records[method] = (path,result,rows)
+    assert set(records) == set(METHODS), "A complete report requires all four measured methods."
+    cfg = records["fa2"][1]["config"]
+    schedule = [(r["sigma"], r["noise_sha256"]) for r in records["fa2"][2]]
+    for _, result, rows in records.values():
+        assert all(result["config"][key] == cfg[key] for key in MATCH)
+        assert [(r["sigma"],r["noise_sha256"]) for r in rows] == schedule
+        assert [s["step"] for s in result["samples"]] == cfg["checkpoint_steps"]
+    return records
+
+
+def report(records, out):
+    out.mkdir(parents=True, exist_ok=True)
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), constrained_layout=True)
+    summary = []
+    base = records["fa2"][1]["average_last_20_loss"]
+    for method, label in METHODS.items():
+        _, result, rows = records[method]
+        loss = np.array([r["loss"] for r in rows])
+        window = min(20, len(loss))
+        smooth = np.convolve(loss, np.ones(window)/window, mode="valid")
+        xs = [[r["step"] for r in rows], [r["elapsed_training_seconds"] for r in rows]]
+        for ax,x in zip(axes,xs):
+            line, = ax.plot(x[window-1:], smooth, label=label)
+            ax.plot(x, loss, color=line.get_color(), alpha=.12, linewidth=.5)
+        summary.append(dict(method=label, mean_final_20_loss=result["average_last_20_loss"],
+                            final_20_relative_to_fa2=result["average_last_20_loss"]/base,
+                            worst_loss=float(loss.max()), final_image_psnr_db=result["samples"][-1]["psnr_db"],
+                            final_image_mae=result["samples"][-1]["mae"], training_seconds=result["training_seconds"],
+                            peak_cuda_gib=result["peak_cuda_bytes"]/2**30))
+    for ax,x in zip(axes,["Optimizer step", "Training wall time (s)"]):
+        ax.set_xlabel(x)
+        ax.set_ylabel("Flow-matching MSE")
+        ax.set_yscale("log")
+        ax.grid(alpha=.18)
+    axes[0].legend()
+    fig.savefig(out / "loss-curves.png", dpi=175)
+    plt.close(fig)
+    steps = records["fa2"][1]["config"]["checkpoint_steps"]
+    fig, axes = plt.subplots(len(METHODS),1+len(steps),figsize=(2.3*(1+len(steps)), 2.3*len(METHODS)),
+                             squeeze=False, constrained_layout=True)
+    for row,(method,label) in enumerate(METHODS.items()):
+        p=records[method][0]
+        for col,f in enumerate([p/'target.png']+[p/f'sample-{step:05}.png' for step in steps]):
+            ax=axes[row,col]
+            with Image.open(f) as image: ax.imshow(image)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if row==0: ax.set_title("Target" if col==0 else f"Step {steps[col-1]}")
+            if col==0: ax.set_ylabel(label)
+    fig.savefig(out/"fixed-seed-samples.png",dpi=125)
+    plt.close(fig)
+    with (out/"summary.csv").open("w",newline="") as f:
+        writer=csv.DictWriter(f,fieldnames=summary[0])
+        writer.writeheader()
+        writer.writerows(summary)
+
+
+if __name__ == "__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runs",nargs=4,type=Path)
+    parser.add_argument("--output",required=True,type=Path)
+    args=parser.parse_args()
+    report(load(args.runs), args.output)
