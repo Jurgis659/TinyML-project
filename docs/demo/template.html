@@ -1,0 +1,954 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <meta name="color-scheme" content="light" />
+    <title>Training with VC-Attention · Group 22</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f6f4ef;
+        color: #192d33;
+        font:
+          16px/1.5 "Helvetica Neue",
+          Arial,
+          sans-serif;
+      }
+      button,
+      select {
+        font: inherit;
+      }
+      button,
+      select {
+        cursor: pointer;
+      }
+      button:focus-visible,
+      select:focus-visible,
+      a:focus-visible {
+        outline: 3px solid #bd620e;
+        outline-offset: 3px;
+      }
+      .wrap {
+        max-width: 1160px;
+        padding: 0 32px;
+        margin: auto;
+      }
+      header {
+        background: #153e41;
+        color: #f4f4e8;
+      }
+      .brand {
+        display: flex;
+        justify-content: space-between;
+        padding: 18px 0;
+        border-bottom: 1px solid #54807b;
+        font-size: 14px;
+        letter-spacing: 0.03em;
+      }
+      .hero {
+        padding: 38px 0 34px;
+        display: grid;
+        grid-template-columns: 1.8fr 1fr;
+        gap: 32px;
+        align-items: end;
+      }
+      h1,
+      h2,
+      h3 {
+        line-height: 1.12;
+        margin: 0;
+      }
+      h1,
+      h2 {
+        font-family: Baskerville, Georgia, serif;
+        font-weight: 500;
+      }
+      h1 {
+        font-size: clamp(39px, 5.6vw, 72px);
+        letter-spacing: -0.04em;
+        max-width: 780px;
+      }
+      h1 span {
+        color: #b7d8c3;
+        white-space: nowrap;
+      }
+      h2 {
+        font-size: clamp(29px, 4vw, 45px);
+        letter-spacing: -0.03em;
+      }
+      h3 {
+        font-size: 17px;
+        font-weight: 650;
+      }
+      p {
+        margin: 10px 0;
+      }
+      .hero p {
+        color: #d2e2d7;
+        max-width: 60ch;
+      }
+      .principle {
+        color: #ecf3eb;
+        border-left: 2px solid #a2cdb0;
+        padding: 4px 0 4px 18px;
+      }
+      .principle strong {
+        color: #b7d8c3;
+      }
+      .tabs {
+        display: flex;
+        gap: 5px;
+        flex-wrap: wrap;
+        padding: 15px 0;
+        border-bottom: 1px solid #ccd2cb;
+      }
+      .tabs button {
+        border: 0;
+        background: transparent;
+        color: #426063;
+        padding: 8px 14px;
+        border-radius: 4px;
+        font-weight: 600;
+        font-size: 14px;
+      }
+      .tabs button[aria-selected="true"] {
+        background: #163e41;
+        color: white;
+      }
+      .tabs button:hover {
+        box-shadow: inset 0 0 0 1px #9eb0a7;
+      }
+      section {
+        padding: 29px 0 35px;
+      }
+      .lead {
+        max-width: 900px;
+        color: #395056;
+      }
+      .selectors {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+        margin: 21px 0 18px;
+      }
+      .selectors label {
+        display: grid;
+        gap: 4px;
+        font-size: 12px;
+        font-weight: 650;
+        color: #486065;
+      }
+      .selectors select {
+        min-width: 115px;
+        max-width: 285px;
+        background: #fff;
+        border: 1px solid #aebdb6;
+        color: #163e41;
+        padding: 8px 25px 8px 10px;
+        border-radius: 4px;
+        font-size: 15px;
+      }
+      .stage {
+        background: white;
+        border: 1px solid #d0d7d0;
+        border-radius: 8px;
+        padding: 22px;
+        box-shadow: 0 2px 7px #162d2b09;
+      }
+      .scroll {
+        overflow-x: auto;
+      }
+      .status {
+        background: #eaf1e6;
+        border-left: 3px solid #548168;
+        padding: 12px 14px;
+      }
+      .note {
+        font-size: 14px;
+        color: #4d6468;
+        margin: 12px 0 0;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        margin: 12px 0 2px;
+        text-align: left;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+      }
+      th,
+      td {
+        padding: 10px 12px;
+        border-bottom: 1px solid #dfe3de;
+      }
+      th {
+        font-size: 12px;
+        letter-spacing: 0.015em;
+        color: #426063;
+        background: #eff3ed;
+      }
+      td {
+        font-size: 14px;
+      }
+      tr:last-child td {
+        border-bottom: 0;
+      }
+      td:first-child {
+        font-weight: 650;
+      }
+      .barbox {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        min-width: 170px;
+      }
+      .track {
+        background: #e3eae4;
+        width: 90px;
+        height: 9px;
+        border-radius: 8px;
+        overflow: hidden;
+      }
+      .bar {
+        display: block;
+        height: 100%;
+        background: #287168;
+      }
+      .samples {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+        gap: 12px;
+        margin: 14px 0;
+      }
+      .samples figure.target-only {
+        max-width: 230px;
+      }
+      .samples figure {
+        margin: 0;
+      }
+      .samples img {
+        width: 100%;
+        display: block;
+        border-radius: 4px;
+        aspect-ratio: 1;
+        object-fit: cover;
+      }
+      .samples figcaption {
+        font-size: 13px;
+        color: #496063;
+        margin: 5px 0;
+      }
+      .samples strong {
+        display: block;
+        color: #193e41;
+      }
+      .plot {
+        display: block;
+        max-width: 750px;
+        width: 100%;
+        height: 265px;
+      }
+      .legend {
+        font-size: 13px;
+        margin: 8px 0 0;
+        color: #47585d;
+      }
+      .legend span {
+        margin-right: 18px;
+      }
+      .legend b {
+        display: inline-block;
+        width: 16px;
+        height: 3px;
+        vertical-align: middle;
+        margin: 0 5px 3px 0;
+      }
+      .context {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 24px;
+        border-top: 1px solid #cdd4cd;
+        padding-top: 20px;
+        margin: 24px 0 0;
+      }
+      .context p {
+        font-size: 14px;
+        color: #495d60;
+      }
+      .eq {
+        font:
+          21px Georgia,
+          serif;
+        color: #204d45;
+      }
+      footer {
+        font-size: 13px;
+        border-top: 1px solid #cdd4cd;
+        padding: 16px 0 28px;
+        color: #516468;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 680px) {
+        .wrap {
+          padding: 0 16px;
+        }
+        .hero {
+          grid-template-columns: 1fr;
+          padding: 28px 0 20px;
+          gap: 12px;
+        }
+        .principle {
+          font-size: 14px;
+        }
+        .tabs {
+          gap: 3px;
+        }
+        .tabs button {
+          font-size: 13px;
+          padding: 7px 9px;
+        }
+        .stage {
+          padding: 12px;
+        }
+        .selectors {
+          gap: 9px;
+        }
+        .selectors select {
+          max-width: 250px;
+        }
+        th,
+        td {
+          padding: 8px;
+        }
+        .context {
+          grid-template-columns: 1fr;
+          gap: 10px;
+        }
+        .brand {
+          font-size: 12px;
+        }
+        .samples {
+          grid-template-columns: repeat(2, minmax(110px, 1fr));
+        }
+      }
+      .compute { display:inline-block; border:0; border-radius:5px; padding:9px 14px; color:#fff; background:#176159; font-weight:650; margin:9px 0 4px; }
+      .compute:hover { background:#184c47; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap">
+        <div class="brand">
+          <strong>MIT 6.5940 · TinyML</strong><span>Group 22 · B200 study</span>
+        </div>
+        <div class="hero">
+          <div>
+            <h1>Training with <span>VC-Attention</span></h1>
+            <p>
+              Explore the gradients, execution times and training outcomes of a
+              backward-pass prototype for value-smoothed attention.
+            </p>
+          </div>
+          <div class="principle">
+            <strong>The central idea</strong><br />Group similar values,
+            subtract a mean from each tile, then restore its contribution with
+            the exact softmax mass.
+          </div>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <nav class="tabs" aria-label="Experiments" role="tablist" id="tabs"></nav>
+      <section id="panel" role="tabpanel" aria-labelledby="tab-checks">
+        <h2 id="heading"></h2>
+        <p class="lead" id="intro"></p>
+        <div class="selectors" id="controls"></div>
+        <div class="stage" id="stage"></div>
+        <div class="context">
+          <div>
+            <h3>Value smoothing</h3>
+            <p><span class="eq">V = block mean + residual</span></p>
+            <p>
+              Keys and values share one permutation. The prototype multiplies
+              the mean by the exact attention mass for its block and applies
+              ExpCast-FP8 probabilities to the quantized residuals.
+            </p>
+          </div>
+          <div>
+            <h3>Gradient checks</h3>
+            <p>
+              Groups, scales and running maxima are frozen in the local
+              surrogate derivative. Forward outputs and gradients with respect
+              to queries, keys and values are compared with an independent FP64
+              reference for that rule.
+            </p>
+          </div>
+        </div>
+      </section>
+      <footer>
+        All measurements and image previews are embedded in this file. The demo
+        runs offline.
+      </footer>
+    </main>
+    <script id="evidence" type="application/json">
+      __EVIDENCE__
+    </script>
+    <script>
+      "use strict";
+      const data = JSON.parse(document.getElementById("evidence").textContent);
+      const tabs = {
+        forward: [
+          "Run the prototype", "Compute VC-Attention in your browser",
+          "Run a forward and backward pass locally and compare every output and gradient with the saved PyTorch surrogate. The example uses one head, 64 channels and two tiles of 128 keys."
+        ],
+        components: [
+          "Component study",
+          "What changes when values are smoothed?",
+          "Toggle each low-precision component and compare the measured output and gradients against dense attention. The data come from an FP64 CPU ablation on the same BF16 input values.",
+        ],
+        checks: [
+          "Gradient checks",
+          "Numerical fidelity",
+          "Relative RMS error measures the size of a difference relative to the reference tensor. Compare the prototype’s implementation error with the BF16 floor and with its approximation error against dense attention.",
+        ],
+        timings: [
+          "Latency",
+          "Attention latency",
+          "Compare synchronized attention calls at the same sequence length. The proposal uses VC, dense FA2, Sparse FA4 and PiSA (FA4). The team also measured dense FA4, the single-pass PiSA CUDA engine and its independent SageBwd reconstruction.",
+        ],
+        toys: [
+          "Function fits",
+          "Learning four functions",
+          "Each optimizer step receives newly drawn inputs. Choose a method to compare its learned curve with the target on a fixed held-out grid.",
+        ],
+        image: [
+          "Image fine-tuning",
+          "Single-prompt Qwen-Image",
+          "The study fits one prompt and one RGB target using the pretrained diffusion transformer. All methods share initial adapter weights, optimizer settings, noise, timesteps and checkpoint sampling seed.",
+        ],
+        scaling: [
+          "GPU scaling",
+          "Fixed-work GPU scaling",
+          "Every optimizer step processes eight microbatches of 512 queries. Speedup uses the one-GPU timing of the same method on the same host, when available.",
+        ],
+      };
+      const state = { tab: "forward" };
+      const node = (tag, txt, cls) => {
+        const n = document.createElement(tag);
+        if (txt !== undefined) n.textContent = txt;
+        if (cls) n.className = cls;
+        return n;
+      };
+      const stage = document.getElementById("stage"),
+        controls = document.getElementById("controls");
+      function values(rows, field) {
+        return [...new Set(rows.map((r) => r[field]))];
+      }
+      function select(label, key, items, preferred, display = String) {
+        const use = items.includes(state[key])
+          ? state[key]
+          : items.includes(preferred)
+            ? preferred
+            : items[0];
+        state[key] = use;
+        const lab = node("label", label),
+          s = node("select");
+        s.id = key;
+        for (const item of items) {
+          const o = node("option", display(item));
+          o.value = String(item);
+          o.selected = item === use;
+          s.append(o);
+        }
+        s.addEventListener("change", () => {
+          state[key] = items.find((i) => String(i) === s.value);
+          draw();
+          document.getElementById(key).focus();
+        });
+        lab.append(s);
+        controls.append(lab);
+        return use;
+      }
+      function table(headers, rows) {
+        const outer = node("div", undefined, "scroll"),
+          t = node("table"),
+          head = node("thead"),
+          tr = node("tr"),
+          b = node("tbody");
+        headers.forEach((h) => tr.append(node("th", h)));
+        head.append(tr);
+        t.append(head, b);
+        rows.forEach((row) => {
+          const line = node("tr");
+          row.forEach((value) => {
+            const td = node("td");
+            if (value instanceof Node) td.append(value);
+            else td.textContent = value;
+            line.append(td);
+          });
+          b.append(line);
+        });
+        outer.append(t);
+        stage.append(outer);
+      }
+      function note(s) {
+        stage.append(node("p", s, "note"));
+      }
+      function pending(s) {
+        stage.append(node("p", s, "status"));
+      }
+      const percent = (n) => (n == null ? "—" : (100 * n).toPrecision(4) + "%");
+      const keep = (n) =>
+        n === 1 ? "Full sequence" : Math.round(n * 100) + "% requested";
+      const prettyCase = (v) =>
+        v === "captured"
+          ? "Qwen-Image activations"
+          : v === "peaked"
+            ? "Sharply peaked"
+            : v === "random"
+              ? "Random inputs"
+              : v;
+      const tensorNames = {
+        out: "Output",
+        output: "Output",
+        dq: "Query gradient",
+        dk: "Key gradient",
+        dv: "Value gradient",
+      };
+      function components() {
+        if (!Object.keys(data.components).length) {
+          pending("Component measurements have not been added to this export.");
+          return;
+        }
+        const which = select(
+          "Input",
+          "componentCase",
+          Object.keys(data.components),
+          "captured",
+          prettyCase,
+        );
+        const smooth =
+          select(
+            "V-Smooth",
+            "componentSmooth",
+            ["Enabled", "Disabled"],
+            "Enabled",
+          ) === "Enabled";
+        const expcast =
+          select(
+            "ExpCast",
+            "componentExp",
+            ["Enabled", "Disabled"],
+            "Enabled",
+          ) === "Enabled";
+        const key = smooth
+          ? expcast
+            ? "both"
+            : "v_smooth"
+          : expcast
+            ? "expcast"
+            : "dense";
+        const rows = data.components[which][key];
+        const labels = {
+          both: "V-Smooth and ExpCast",
+          expcast: "ExpCast only",
+          v_smooth: "V-Smooth only",
+          dense: "Full-precision control",
+        };
+        stage.append(node("h3", labels[key] + " · " + prettyCase(which)));
+        table(
+          [
+            "Tensor",
+            "Relative RMS error",
+            "Cosine similarity",
+            "Max. absolute error",
+          ],
+          Object.entries(rows).map(([n, v]) => [
+            tensorNames[n],
+            v.rrmse < 1e-12 ? "< 1e−10%" : percent(v.rrmse),
+            v.cosine.toFixed(6),
+            v.max_abs.toPrecision(4),
+          ]),
+        );
+        note(
+          "512 tokens · 2 heads · head width 128. The captured case uses real joint text/image activations from Qwen-Image transformer block 30.",
+        );
+      }
+      function checks() {
+        let rows = data.checks;
+        const m = select(
+          "Method",
+          "errorMethod",
+          values(rows, "method"),
+          "VC prototype",
+        );
+        rows = rows.filter((r) => r.method === m);
+        const c = select(
+          "Input",
+          "errorCase",
+          values(rows, "case"),
+          "captured",
+          prettyCase,
+        );
+        rows = rows.filter((r) => r.case === c);
+        const n = select(
+          "Sequence length",
+          "errorSeq",
+          values(rows, "seq"),
+          "512",
+        );
+        rows = rows.filter((r) => r.seq === n);
+        const den = select(
+          "Key blocks",
+          "errorKeep",
+          values(rows, "keep"),
+          0.25,
+          keep,
+        );
+        const r = rows.find((x) => x.keep === den);
+        stage.append(node("h3", r.method + " · " + prettyCase(r.case)));
+        table(
+          [
+            "Tensor",
+            "Against surrogate",
+            "BF16 floor",
+            "Against dense",
+            "Surrogate cosine",
+            "Bitwise repeat",
+          ],
+          r.tensors.map((t) => [
+            tensorNames[t.name.toLowerCase()],
+            percent(t.error),
+            percent(t.floor),
+            percent(t.dense),
+            Number(t.cosine).toFixed(6),
+            t.repeat ? "Yes" : "No",
+          ]),
+        );
+        note(r.heads + " heads · head width " + r.width + ". " + r.notes);
+      }
+      function timings() {
+        if (!data.timings.length) {
+          pending(
+            "The matched B200 timing sweep has no verified rows in this export.",
+          );
+          return;
+        }
+        let rows = data.timings;
+        const seq = select(
+          "Sequence length",
+          "timeSeq",
+          values(rows, "seq").sort((a, b) => a - b),
+          512,
+        );
+        rows = rows.filter((r) => r.seq === seq);
+        const phase = select(
+          "Timed phase",
+          "timePhase",
+          values(rows, "phase"),
+          "backward",
+        );
+        rows = rows.filter((r) => r.phase === phase);
+        const densities = values(
+          rows.filter((r) => r.keep < 1),
+          "keep",
+        );
+        const density = densities.length
+          ? select(
+              "Sparse key blocks",
+              "timeKeep",
+              densities.sort(),
+              0.25,
+              keep,
+            )
+          : 1;
+        rows = rows.filter((r) => r.keep === 1 || r.keep === density);
+        const m = select(
+          "Method",
+          "timeMethod",
+          ["All methods", ...values(rows, "method")],
+          "All methods",
+        );
+        if (m !== "All methods") rows = rows.filter((r) => r.method === m);
+        rows.sort((a, b) => a.us - b.us);
+        const max = Math.max(...rows.map((r) => r.us));
+        stage.append(
+          node(
+            "h3",
+            phase[0].toUpperCase() +
+              phase.slice(1) +
+              " · " +
+              seq.toLocaleString() +
+              " tokens",
+          ),
+        );
+        table(
+          [
+            "Method",
+            "Requested keep",
+            "Median time (µs)",
+            "Peak allocation (MiB)",
+          ],
+          rows.map((r) => {
+            const b = node("div", undefined, "barbox"),
+              track = node("div", undefined, "track"),
+              fill = node("span", undefined, "bar");
+            fill.style.width = (100 * r.us) / max + "%";
+            track.append(fill);
+            b.append(track, node("span", r.us.toFixed(1)));
+            return [r.method, keep(r.keep), b, r.mib.toFixed(1)];
+          }),
+        );
+        note(
+          "NVIDIA B200 · " +
+            rows[0].heads +
+            " heads · width " +
+            rows[0].width +
+            " · " +
+            rows[0].warm +
+            " warmups · " +
+            rows[0].reps +
+            " measured calls. Peak allocation is reported by the PyTorch allocator.",
+        );
+      }
+      function drawFit(canvas, row) {
+        const ratio = window.devicePixelRatio || 1;
+        const w = Math.max(240, canvas.clientWidth),
+          h = 265;
+        canvas.width = w * ratio;
+        canvas.height = h * ratio;
+        const c = canvas.getContext("2d");
+        c.scale(ratio, ratio);
+        const x0 = Math.min(...row.xs),
+          x1 = Math.max(...row.xs),
+          y0 = Math.min(...row.target, ...row.fitted),
+          y1 = Math.max(...row.target, ...row.fitted);
+        const toX = (x) => 45 + ((x - x0) / (x1 - x0)) * (w - 60),
+          toY = (y) => h - 32 - ((y - y0) / Math.max(y1 - y0, 1e-9)) * (h - 50);
+        c.font = "12px system-ui";
+        c.strokeStyle = "#dce6de";
+        c.fillStyle = "#435559";
+        for (let j = 0; j <= 4; j++) {
+          const y = y0 + ((y1 - y0) * j) / 4;
+          c.fillText(y.toFixed(2), 1, toY(y) + 4);
+          c.beginPath();
+          c.moveTo(42, toY(y));
+          c.lineTo(w - 14, toY(y));
+          c.stroke();
+        }
+        for (const x of [x0, (x0 + x1) / 2, x1]) {
+          c.fillText(x.toFixed(1), toX(x) - 8, h - 8);
+        }
+        const order = row.xs
+          .map((_, i) => i)
+          .sort((a, b) => row.xs[a] - row.xs[b]);
+        for (const [ys, color, dash] of [
+          [row.target, "#b86b25", []],
+          [row.fitted, "#176965", [7, 4]],
+        ]) {
+          c.strokeStyle = color;
+          c.lineWidth = 2.2;
+          c.setLineDash(dash);
+          c.beginPath();
+          order.forEach((i, j) => {
+            j
+              ? c.lineTo(toX(row.xs[i]), toY(ys[i]))
+              : c.moveTo(toX(row.xs[i]), toY(ys[i]));
+          });
+          c.stroke();
+        }
+      }
+      function toys() {
+        if (!data.toys.length) {
+          pending(
+            "Verified B200 function-fitting outputs have not been added to this export.",
+          );
+          return;
+        }
+        const task = select(
+          "Target function",
+          "toyTask",
+          values(data.toys, "task"),
+          values(data.toys, "task")[0],
+        );
+        const rows = data.toys.filter((r) => r.task === task);
+        const name = select(
+          "Model curve",
+          "toyMethod",
+          values(rows, "method"),
+          "VC prototype",
+        );
+        const row = rows.find((r) => r.method === name);
+        stage.append(node("h3", task + " · " + name));
+        const canvas = node("canvas", undefined, "plot");
+        canvas.setAttribute("role", "img");
+        canvas.setAttribute(
+          "aria-label",
+          "Held-out target and prediction for " + task + " with " + name,
+        );
+        stage.append(canvas);
+        const legend = node("p", undefined, "legend");
+        for (const [t, color] of [
+          ["Target", "#b86b25"],
+          ["Prediction", "#176965"],
+        ]) {
+          let s = node("span"),
+            k = node("b");
+          k.style.background = color;
+          s.append(k, document.createTextNode(t));
+          legend.append(s);
+        }
+        stage.append(legend);
+        table(
+          ["Method", "Held-out R²", "Mean step (ms)"],
+          rows.map((r) => [r.method, r.held.toFixed(5), r.step.toFixed(3)]),
+        );
+        note(row.steps + " optimizer steps, using a fixed held-out grid.");
+        requestAnimationFrame(() => drawFit(canvas, row));
+      }
+      function figure(src, title, desc) {
+        const f = node("figure"),
+          img = node("img"),
+          cap = node("figcaption");
+        img.src = src;
+        img.alt = title;
+        cap.append(node("strong", title), document.createTextNode(desc));
+        f.append(img, cap);
+        return f;
+      }
+      function image() {
+        stage.append(node("h3", "Conditioning prompt"));
+        stage.append(node("p", data.prompt));
+        const out = node("div", undefined, "samples");
+        stage.append(out);
+        const target = figure(data.target, "Target", "512 × 512 RGB crop");
+        out.append(target);
+        if (!Object.keys(data.samples).length) {
+          target.classList.add("target-only");
+          pending(
+            "The complete matched checkpoint set has not yet been added to this export.",
+          );
+          return;
+        }
+        const first = Object.values(data.samples)[0];
+        const step = select(
+          "Optimizer checkpoint",
+          "imageStep",
+          values(first, "step"),
+          first.at(-1).step,
+        );
+        for (const [m, samples] of Object.entries(data.samples)) {
+          const s = samples.find((x) => x.step === step);
+          out.append(figure(s.photo, m, s.psnr.toFixed(2) + " dB PSNR"));
+        }
+        note("Previews are resized for this page. Higher PSNR means closer pixel agreement with the 512 × 512 target. These four methods used the same starting LoRA weights in the pretrained 20.43B-parameter transformer.");
+        stage.append(node("h3", "Flow-matching training loss"));
+        const axis = select("Loss horizontal axis", "lossAxis", ["Optimizer step", "Wall time (seconds)"], "Optimizer step");
+        const canvas = node("canvas", undefined, "plot");
+        canvas.setAttribute("role","img");canvas.setAttribute("aria-label","Mean flow-matching loss by method and "+axis);
+        stage.append(canvas);
+        requestAnimationFrame(()=>drawLoss(canvas, axis));
+        const lg = node("p",undefined,"legend");
+        Object.keys(data.training).forEach((method,i)=>{const s=node("span"), sw=node("b");sw.style.background=lossColors[i];s.append(sw,document.createTextNode(method));lg.append(s);});
+        stage.append(lg);
+        table(["Method","Final-20 mean loss","Training wall (s)","Peak allocation (GiB)"],Object.entries(data.training).map(([m,t])=>[m,t.last20.toPrecision(4),t.seconds.toFixed(1),t.peak.toFixed(1)]));
+        note("Each curve shows means of 20 consecutive steps on a logarithmic vertical axis. Training wall time excludes checkpoint image generation. Methods ran on separate B200 allocations.");
+      }
+      const lossColors = ["#143e42","#bd651f","#5d71a4","#8b3862"];
+      function drawLoss(canvas,axis){
+        const dpr=window.devicePixelRatio||1,w=Math.max(240,canvas.clientWidth),h=265;
+        canvas.width=w*dpr;canvas.height=h*dpr;const g=canvas.getContext("2d");g.scale(dpr,dpr);
+        const key=axis==="Optimizer step"?"step":"seconds";
+        const rows=Object.values(data.training).flatMap(t=>t.bins);
+        const xmax=Math.max(...rows.map(r=>r[key]));
+        const lo=Math.floor(Math.log10(Math.min(...rows.map(r=>r.mean_loss).filter(x=>x>0))));
+        const hi=Math.max(lo+1,Math.ceil(Math.log10(Math.max(...rows.map(r=>r.mean_loss)))));
+        const X=x=>48+x/xmax*(w-72),Y=y=>h-38-(Math.log10(Math.max(10**lo,y))-lo)/(hi-lo)*(h-58);
+        g.font="12px system-ui";g.fillStyle="#435559";g.strokeStyle="#dce6de";
+        for(let power=lo;power<=hi;power++){const y=10**power;g.fillText(y.toPrecision(1),2,Y(y)+3);g.beginPath();g.moveTo(46,Y(y));g.lineTo(w-24,Y(y));g.stroke();}
+        for (const x of [0,xmax/2,xmax])g.fillText(x.toFixed(0),X(x)-7,h-21);
+        g.textAlign="center";g.fillText(axis,w/2,h-3);g.textAlign="start";
+        Object.values(data.training).forEach((t,i)=>{g.strokeStyle=lossColors[i];g.lineWidth=2.2;g.beginPath();t.bins.forEach((r,j)=>{if(j)g.lineTo(X(r[key]),Y(r.mean_loss));else g.moveTo(X(r[key]),Y(r.mean_loss));});g.stroke();});
+      }
+      function scaling() {
+        const hosts = Object.keys(data.scaling);
+        const mostMeasurements = hosts.reduce((winner, entry) => data.scaling[entry].length > data.scaling[winner].length ? entry : winner, hosts[0]);
+        const host = select("Allocation", "scaleHost", hosts, mostMeasurements, (s) => s.replaceAll("-", " "));
+        const rows = data.scaling[host];
+        if (!rows) {
+          pending(
+            "Verified B200 scaling results have not been added to this export.",
+          );
+          return;
+        }
+        table(
+          ["Method", "Ranks", "Wall time (ms/step)", "Within-host speedup"],
+          rows.map((r) => [
+            r.backend === "fa4" ? "Dense FA4" : "PiSA CUDA",
+            r.gpu_count,
+            r.milliseconds_per_step.toFixed(2),
+            r.speedup == null ? "—" : r.speedup.toFixed(2) + "×",
+          ]),
+        );
+        note(
+          "Same workload at each rank count on this allocation. A missing within-host one-rank baseline leaves the speedup undefined.",
+        );
+      }
+      __FORWARD_CODE__
+      const renders = { forward, components, checks, timings, toys, image, scaling };
+      function draw() {
+        const [_, title, desc] = tabs[state.tab];
+        document.getElementById("heading").textContent = title;
+        document.getElementById("intro").textContent = desc;
+        controls.replaceChildren();
+        stage.replaceChildren();
+        document
+          .getElementById("panel")
+          .setAttribute("aria-labelledby", "tab-" + state.tab);
+        document.querySelectorAll(".tabs button").forEach((b) => {
+          b.setAttribute("aria-selected", String(b.id === "tab-" + state.tab));
+          b.tabIndex = b.id === "tab-" + state.tab ? 0 : -1;
+        });
+        renders[state.tab]();
+      }
+      const names = Object.keys(tabs);
+      for (const key of names) {
+        const b = node("button", tabs[key][0]);
+        b.type = "button";
+        b.id = "tab-" + key;
+        b.setAttribute("role", "tab");
+        b.setAttribute("aria-controls", "panel");
+        b.addEventListener("click", () => {
+          state.tab = key;
+          draw();
+        });
+        b.addEventListener("keydown", (e) => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key))
+            return;
+          e.preventDefault();
+          const i = names.indexOf(key);
+          state.tab =
+            e.key === "Home"
+              ? names[0]
+              : e.key === "End"
+                ? names.at(-1)
+                : names[
+                    (i + names.length + (e.key === "ArrowRight" ? 1 : -1)) %
+                      names.length
+                  ];
+          draw();
+          document.getElementById("tab-" + state.tab).focus();
+        });
+        document.getElementById("tabs").append(b);
+      }
+      draw();
+    </script>
+  </body>
+</html>

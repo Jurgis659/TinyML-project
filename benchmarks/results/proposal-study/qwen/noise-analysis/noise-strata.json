@@ -1,0 +1,133 @@
+{
+  "source_sha256": "fd12d6f265f4c8059bebdaf67acca4de73b07f8e87d7e005036dfa86b05671d3",
+  "scope": "Post hoc description of one prompt and one training seed.",
+  "bins": "Four equal-width bins of the specified [0.02, 0.98] noise schedule. Only the final upper edge is included.",
+  "paired_ratio": "Median per-step method loss divided by the matched FA2 loss, computed after within-step division.",
+  "own_history_excursion": "Loss above 3 times the method's previous 20-step median. The first 20 steps are excluded.",
+  "strata": [
+    {
+      "lower": 0.02,
+      "upper": 0.26,
+      "count": 256,
+      "methods": {
+        "fa2": {
+          "median_loss": 0.22840984165668488,
+          "median_paired_ratio_to_fa2": 1.0,
+          "own_history_excursions": 187,
+          "steps_above_3x_matched_fa2": 0
+        },
+        "sparse-fa4": {
+          "median_loss": 0.304352730512619,
+          "median_paired_ratio_to_fa2": 1.2503584606608333,
+          "own_history_excursions": 160,
+          "steps_above_3x_matched_fa2": 0
+        },
+        "pisa-fa4": {
+          "median_loss": 1.0626561641693115,
+          "median_paired_ratio_to_fa2": 4.682450829067262,
+          "own_history_excursions": 0,
+          "steps_above_3x_matched_fa2": 177
+        },
+        "vc": {
+          "median_loss": 0.23700853437185287,
+          "median_paired_ratio_to_fa2": 1.004546145695615,
+          "own_history_excursions": 185,
+          "steps_above_3x_matched_fa2": 0
+        }
+      }
+    },
+    {
+      "lower": 0.26,
+      "upper": 0.5,
+      "count": 256,
+      "methods": {
+        "fa2": {
+          "median_loss": 0.06515371054410934,
+          "median_paired_ratio_to_fa2": 1.0,
+          "own_history_excursions": 10,
+          "steps_above_3x_matched_fa2": 0
+        },
+        "sparse-fa4": {
+          "median_loss": 0.10240877792239189,
+          "median_paired_ratio_to_fa2": 1.561200966930213,
+          "own_history_excursions": 1,
+          "steps_above_3x_matched_fa2": 0
+        },
+        "pisa-fa4": {
+          "median_loss": 1.0576752424240112,
+          "median_paired_ratio_to_fa2": 16.353772390405062,
+          "own_history_excursions": 0,
+          "steps_above_3x_matched_fa2": 256
+        },
+        "vc": {
+          "median_loss": 0.06720530614256859,
+          "median_paired_ratio_to_fa2": 1.0365554559328376,
+          "own_history_excursions": 8,
+          "steps_above_3x_matched_fa2": 0
+        }
+      }
+    },
+    {
+      "lower": 0.5,
+      "upper": 0.74,
+      "count": 237,
+      "methods": {
+        "fa2": {
+          "median_loss": 0.030127450823783875,
+          "median_paired_ratio_to_fa2": 1.0,
+          "own_history_excursions": 0,
+          "steps_above_3x_matched_fa2": 0
+        },
+        "sparse-fa4": {
+          "median_loss": 0.05609417334198952,
+          "median_paired_ratio_to_fa2": 1.8581240545550284,
+          "own_history_excursions": 0,
+          "steps_above_3x_matched_fa2": 0
+        },
+        "pisa-fa4": {
+          "median_loss": 1.0511623620986938,
+          "median_paired_ratio_to_fa2": 34.9745044752119,
+          "own_history_excursions": 0,
+          "steps_above_3x_matched_fa2": 237
+        },
+        "vc": {
+          "median_loss": 0.032761819660663605,
+          "median_paired_ratio_to_fa2": 1.0516070009555778,
+          "own_history_excursions": 0,
+          "steps_above_3x_matched_fa2": 0
+        }
+      }
+    },
+    {
+      "lower": 0.74,
+      "upper": 0.98,
+      "count": 251,
+      "methods": {
+        "fa2": {
+          "median_loss": 0.02583322674036026,
+          "median_paired_ratio_to_fa2": 1.0,
+          "own_history_excursions": 0,
+          "steps_above_3x_matched_fa2": 0
+        },
+        "sparse-fa4": {
+          "median_loss": 0.0552171990275383,
+          "median_paired_ratio_to_fa2": 2.089350753932387,
+          "own_history_excursions": 0,
+          "steps_above_3x_matched_fa2": 7
+        },
+        "pisa-fa4": {
+          "median_loss": 1.0581061840057373,
+          "median_paired_ratio_to_fa2": 40.89845985645361,
+          "own_history_excursions": 0,
+          "steps_above_3x_matched_fa2": 251
+        },
+        "vc": {
+          "median_loss": 0.02918807417154312,
+          "median_paired_ratio_to_fa2": 1.0722554337173527,
+          "own_history_excursions": 0,
+          "steps_above_3x_matched_fa2": 0
+        }
+      }
+    }
+  ]
+}

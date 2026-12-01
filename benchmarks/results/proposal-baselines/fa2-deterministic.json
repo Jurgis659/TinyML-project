@@ -1,0 +1,212 @@
+{
+  "torch": "2.14.0+cu130",
+  "gpu": "NVIDIA B200",
+  "seed": 22025,
+  "torch_deterministic_algorithms": true,
+  "cases": [
+    {
+      "method": "fa2",
+      "length": 128,
+      "q_k_amplitude": 1.0,
+      "measurements": {
+        "out": {
+          "implementation": {
+            "rrmse": 0.0021312379806866155,
+            "cosine": 0.9999977289155006
+          },
+          "bf16_control": {
+            "rrmse": 0.005226078145775473,
+            "cosine": 0.9999863442911885
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dq": {
+          "implementation": {
+            "rrmse": 0.002366541792195364,
+            "cosine": 0.999997201979336
+          },
+          "bf16_control": {
+            "rrmse": 0.005407920361473589,
+            "cosine": 0.9999854008106974
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dk": {
+          "implementation": {
+            "rrmse": 0.002348378585319335,
+            "cosine": 0.9999972428956947
+          },
+          "bf16_control": {
+            "rrmse": 0.005385780953737109,
+            "cosine": 0.9999855103444713
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dv": {
+          "implementation": {
+            "rrmse": 0.0023455554920188406,
+            "cosine": 0.9999972501052337
+          },
+          "bf16_control": {
+            "rrmse": 0.005338636967997752,
+            "cosine": 0.9999857495798656
+          },
+          "repeat_bitwise_equal": true
+        }
+      }
+    },
+    {
+      "method": "fa2",
+      "length": 269,
+      "q_k_amplitude": 1.0,
+      "measurements": {
+        "out": {
+          "implementation": {
+            "rrmse": 0.002144208185717123,
+            "cosine": 0.9999977012772454
+          },
+          "bf16_control": {
+            "rrmse": 0.005406886979834611,
+            "cosine": 0.9999853829298743
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dq": {
+          "implementation": {
+            "rrmse": 0.002373570277041979,
+            "cosine": 0.9999971830786745
+          },
+          "bf16_control": {
+            "rrmse": 0.0059683336624590235,
+            "cosine": 0.999982198099699
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dk": {
+          "implementation": {
+            "rrmse": 0.002368121627125302,
+            "cosine": 0.9999971959985389
+          },
+          "bf16_control": {
+            "rrmse": 0.0059203460364232316,
+            "cosine": 0.9999824810731279
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dv": {
+          "implementation": {
+            "rrmse": 0.0023514721331873135,
+            "cosine": 0.9999972368476284
+          },
+          "bf16_control": {
+            "rrmse": 0.0054409383659857515,
+            "cosine": 0.9999851986528765
+          },
+          "repeat_bitwise_equal": true
+        }
+      }
+    },
+    {
+      "method": "fa2",
+      "length": 512,
+      "q_k_amplitude": 1.0,
+      "measurements": {
+        "out": {
+          "implementation": {
+            "rrmse": 0.002155363723538504,
+            "cosine": 0.999997677291014
+          },
+          "bf16_control": {
+            "rrmse": 0.00564611334480582,
+            "cosine": 0.999984060626362
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dq": {
+          "implementation": {
+            "rrmse": 0.002369132549207443,
+            "cosine": 0.9999971936087826
+          },
+          "bf16_control": {
+            "rrmse": 0.006063799016886408,
+            "cosine": 0.9999816232397429
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dk": {
+          "implementation": {
+            "rrmse": 0.0023528344043630077,
+            "cosine": 0.9999972321100777
+          },
+          "bf16_control": {
+            "rrmse": 0.006040106251887661,
+            "cosine": 0.9999817608766443
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dv": {
+          "implementation": {
+            "rrmse": 0.0024030375948630367,
+            "cosine": 0.9999971127127454
+          },
+          "bf16_control": {
+            "rrmse": 0.005878159589646059,
+            "cosine": 0.9999827236952341
+          },
+          "repeat_bitwise_equal": true
+        }
+      }
+    },
+    {
+      "method": "fa2",
+      "length": 777,
+      "q_k_amplitude": 3.0,
+      "measurements": {
+        "out": {
+          "implementation": {
+            "rrmse": 0.0016072821056787433,
+            "cosine": 0.9999987095490759
+          },
+          "bf16_control": {
+            "rrmse": 0.021151263576412848,
+            "cosine": 0.9997762931254796
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dq": {
+          "implementation": {
+            "rrmse": 0.004837336607524283,
+            "cosine": 0.9999883007964805
+          },
+          "bf16_control": {
+            "rrmse": 0.038933608223963065,
+            "cosine": 0.9992418788608494
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dk": {
+          "implementation": {
+            "rrmse": 0.004661641782393501,
+            "cosine": 0.9999891373627923
+          },
+          "bf16_control": {
+            "rrmse": 0.039185674255565996,
+            "cosine": 0.9992319560244705
+          },
+          "repeat_bitwise_equal": true
+        },
+        "dv": {
+          "implementation": {
+            "rrmse": 0.0021228295884852784,
+            "cosine": 0.9999977484677944
+          },
+          "bf16_control": {
+            "rrmse": 0.021111356430818556,
+            "cosine": 0.9997771362197132
+          },
+          "repeat_bitwise_equal": true
+        }
+      }
+    }
+  ]
+}
