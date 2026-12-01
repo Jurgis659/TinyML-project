@@ -28,7 +28,7 @@ def write_table(path, rows):
     if not rows:
         return
     with path.open("x", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -137,6 +137,37 @@ def plot_timing(rows, hardware, output):
     plt.close(fig)
 
 
+
+def plot_proposal_tradeoff(records, hardware, output):
+    import matplotlib.pyplot as plt
+    methods = ("fa2", "vc", "sparse-fa4", "pisa-fa4")
+    colors = ("#244565", "#cc4d32", "#007d75", "#756299")
+    fig, axs = plt.subplots(1, 2, figsize=(10.5, 4.6), constrained_layout=True)
+    for method, color in zip(methods, colors):
+        cases = sorted((r for r in records if r["method"] == method and r["keep_fraction"] in (1.0, 0.25)),
+                       key=lambda r: r["shape_bshd"][1])
+        if not cases:
+            continue
+        lengths = [r["shape_bshd"][1] for r in cases]
+        ms = [r["timing"]["combined"]["median_us"] / 1000 for r in cases]
+        memory = [r["timing"]["combined"]["pytorch_extra_peak_bytes"] / 2**20 for r in cases]
+        for ax, values in zip(axs, (ms, memory)):
+            ax.plot(lengths, values, marker="o", color=color, label=label(cases[0]))
+    ticks = sorted({r["shape_bshd"][1] for r in records})
+    for ax in axs:
+        ax.set_xlabel("Sequence length (tokens)")
+        ax.set_xscale("log", base=2)
+        ax.set_xticks(ticks, [f"{n:,}" for n in ticks], rotation=20)
+        ax.grid(axis="y", alpha=.2)
+    axs[0].set_ylabel("Median forward + backward wall time (ms)")
+    axs[1].set_ylabel("Incremental peak PyTorch memory (MiB)")
+    axs[0].legend(loc="center", bbox_to_anchor=(0.5, 0.80), fontsize=8, ncol=2)
+    shape = records[0]["shape_bshd"]
+    fig.suptitle(f"Proposal methods on {hardware} · H={shape[2]}, D={shape[3]}")
+    fig.savefig(output, dpi=180)
+    plt.close(fig)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("inputs", type=Path, nargs="+")
@@ -156,6 +187,8 @@ def main():
         plot_toy(data["toy"], args.hardware, args.output / "regression-loss.png")
     if timing:
         plot_timing(timing, args.hardware, args.output / "latency.png")
+        if any(r["method"] in ("fa2", "vc", "sparse-fa4", "pisa-fa4") for r in data["timing"]):
+            plot_proposal_tradeoff(data["timing"], args.hardware, args.output / "proposal-tradeoff.png")
 
 
 if __name__ == "__main__":
