@@ -13,8 +13,8 @@
 <script>
 "use strict";
 const data=JSON.parse(document.getElementById("evidence").textContent);
-const tabs={checks:["Gradient checks","Numerical fidelity","Relative RMS error measures the size of a difference relative to the reference tensor. Compare the prototype’s implementation error with the BF16 floor and with its approximation error against dense attention."],timings:["Latency","Attention latency","Compare whole attention calls at the same sequence length. Lower synchronized wall time means faster execution. The combined measurement includes grouping and preprocessing."],toys:["Function fits","Learning four functions","Each optimizer step receives newly drawn inputs. Examine the curves and held-out scores from the fixed evaluation grid."],image:["Image fine-tuning","Single-prompt Qwen-Image","The study fits one prompt and one RGB target using the pretrained diffusion transformer. All methods share initial adapter weights, optimizer settings, noise, timesteps and checkpoint sampling seed."],scaling:["GPU scaling","Fixed-work GPU scaling","Every optimizer step processes eight microbatches of 512 queries. Speedup uses the one-GPU timing of the same method on the same host, when available."]};
-const state={tab:"checks"};
+const tabs={components:["Component study","What changes when values are smoothed?","Toggle each low-precision component and compare the measured output and gradients against dense attention. The data come from an FP64 CPU ablation on the same BF16 input values."],checks:["Gradient checks","Numerical fidelity","Relative RMS error measures the size of a difference relative to the reference tensor. Compare the prototype’s implementation error with the BF16 floor and with its approximation error against dense attention."],timings:["Latency","Attention latency","Compare whole attention calls at the same sequence length. Lower synchronized wall time means faster execution. The combined measurement includes grouping and preprocessing."],toys:["Function fits","Learning four functions","Each optimizer step receives newly drawn inputs. Examine the curves and held-out scores from the fixed evaluation grid."],image:["Image fine-tuning","Single-prompt Qwen-Image","The study fits one prompt and one RGB target using the pretrained diffusion transformer. All methods share initial adapter weights, optimizer settings, noise, timesteps and checkpoint sampling seed."],scaling:["GPU scaling","Fixed-work GPU scaling","Every optimizer step processes eight microbatches of 512 queries. Speedup uses the one-GPU timing of the same method on the same host, when available."]};
+const state={tab:data.components.captured?"components":"checks"};
 const node=(tag,txt,cls)=>{const n=document.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n};
 const stage=document.getElementById("stage"),controls=document.getElementById("controls");
 function values(rows,field){return [...new Set(rows.map(r=>r[field]))]}
@@ -31,6 +31,17 @@ const percent=n=>n==null?"—":(100*n).toPrecision(4)+"%";
 const keep=n=>n===1?"Full sequence":Math.round(n*100)+"% requested";
 const prettyCase=v=>v==="captured"?"Qwen-Image activations":v==="peaked"?"Sharply peaked":v==="random"?"Random inputs":v;
 const tensorNames={out:"Output",output:"Output",dq:"Query gradient",dk:"Key gradient",dv:"Value gradient"};
+function components(){
+ if(!Object.keys(data.components).length){pending("Component measurements have not been added to this export.");return}
+ const which=select("Input","componentCase",Object.keys(data.components),"captured",prettyCase);
+ const smooth=select("V-Smooth","componentSmooth",["Enabled","Disabled"],"Enabled")==="Enabled";
+ const expcast=select("ExpCast","componentExp",["Enabled","Disabled"],"Enabled")==="Enabled";
+ const key=smooth?(expcast?"both":"v_smooth"):(expcast?"expcast":"dense");const rows=data.components[which][key];
+ const labels={both:"V-Smooth and ExpCast",expcast:"ExpCast only",v_smooth:"V-Smooth only",dense:"Full-precision control"};
+ stage.append(node("h3",labels[key]+" · "+prettyCase(which)));
+ table(["Tensor","Relative RMS error","Cosine similarity","Max. absolute error"],Object.entries(rows).map(([n,v])=>[tensorNames[n],v.rrmse<1e-12?"< 1e−10%":percent(v.rrmse),v.cosine.toFixed(6),v.max_abs.toPrecision(4)]));
+ note("512 tokens · 2 heads · head width 128. The captured case uses real joint text/image activations from Qwen-Image transformer block 30.");
+}
 function checks(){
  let rows=data.checks;const m=select("Method","errorMethod",values(rows,"method"),"VC prototype");rows=rows.filter(r=>r.method===m);
  const c=select("Input","errorCase",values(rows,"case"),"captured",prettyCase);rows=rows.filter(r=>r.case===c);
@@ -79,7 +90,7 @@ function scaling(){const host=select("Allocation","scaleHost",Object.keys(data.s
  table(["Method","Ranks","Wall time (ms/step)","Within-host speedup"],rows.map(r=>[r.backend==="fa4"?"Dense FA4":"PiSA CUDA",r.gpu_count,r.milliseconds_per_step.toFixed(2),r.speedup==null?"—":r.speedup.toFixed(2)+"×"]));
  note("Same workload at each rank count on this allocation. A missing within-host one-rank baseline leaves the speedup undefined.");
 }
-const renders={checks,timings,toys,image,scaling};
+const renders={components,checks,timings,toys,image,scaling};
 function draw(){const [_,title,desc]=tabs[state.tab];document.getElementById("heading").textContent=title;document.getElementById("intro").textContent=desc;controls.replaceChildren();stage.replaceChildren();document.getElementById("panel").setAttribute("aria-labelledby","tab-"+state.tab);document.querySelectorAll(".tabs button").forEach(b=>{b.setAttribute("aria-selected",String(b.id==="tab-"+state.tab));b.tabIndex=b.id==="tab-"+state.tab?0:-1});renders[state.tab]()}
 const names=Object.keys(tabs);for(const key of names){const b=node("button",tabs[key][0]);b.type="button";b.id="tab-"+key;b.setAttribute("role","tab");b.setAttribute("aria-controls","panel");b.addEventListener("click",()=>{state.tab=key;draw()});b.addEventListener("keydown",e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key))return;e.preventDefault();const i=names.indexOf(key);state.tab=e.key==="Home"?names[0]:e.key==="End"?names.at(-1):names[(i+names.length+(e.key==="ArrowRight"?1:-1))%names.length];draw();document.getElementById("tab-"+state.tab).focus()});document.getElementById("tabs").append(b)}
 draw();

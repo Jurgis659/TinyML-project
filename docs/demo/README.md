@@ -1,6 +1,6 @@
 # Offline experiment explorer
 
-Open `index.html` in a browser. All numeric results and image previews are embedded. Use the gradient-check, latency, function-fit, Qwen-Image and scaling tabs to explore verified evidence. The scaling tab keeps measurements from each allocation together.
+Open `index.html` in a browser. All numeric results and image previews are embedded. Use the component-study, gradient-check, latency, function-fit, Qwen-Image and scaling tabs to explore verified evidence. The scaling tab keeps measurements from each allocation together.
 
 From the repository root, regenerate the page with:
 

@@ -71,8 +71,20 @@ def checked_rows(roots):
     for r, summary in zip(fitted, toy_summary, strict=True):
         toys.append(dict(method=summary["method"], task=r["formula"], held=summary["held_out_R2"],
                          step=summary["mean_ms_per_step"], steps=r["steps"], xs=r["x_eval"], target=r["target_eval"],
-                         fitted=r["prediction_eval"] if "prediction_eval" in r else r["pred_eval"]))
+                         fitted=r["pred_eval"]))
     return checks, timings, toys
+
+
+def component_measures():
+    path = ROOT / "benchmarks/results/proposal-study/vc-ablation/metrics.json"
+    if not path.is_file():
+        return {}
+    raw = json.loads(path.read_text())
+    assert raw["device"] == "cpu" and raw["accumulation"] == "float64"
+    return {case: {name: {tensor: {k: scores[k] for k in ("rrmse", "cosine", "max_abs")}
+                               for tensor, scores in measures.items()}
+                    for name, measures in entry["vs_dense_fp64"].items()}
+            for case, entry in raw["cases"].items()}
 
 
 def qwen_samples(paths):
@@ -99,7 +111,7 @@ def main():
         assert cfg["single_host"] and cfg["hardware"] == "NVIDIA B200"
         sites[path.parent.name] = [{k: r.get(k) for k in ("backend","gpu_count","milliseconds_per_step","speedup")}
                                    for r in cfg["rows"]]
-    payload = dict(checks=checks, timings=timings, toys=toys, scaling=sites,
+    payload = dict(checks=checks, components=component_measures(), timings=timings, toys=toys, scaling=sites,
                    target=photo(ROOT / "benchmarks/qwen_study_inputs/target.png"),
                    prompt=(ROOT / "benchmarks/qwen_study_inputs/prompt.txt").read_text().strip(),
                    samples=qwen_samples(args.qwen_runs))
