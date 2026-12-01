@@ -52,7 +52,8 @@ def full(args, out, run, env):
         overrides.write_text("\n".join(FA4_OVERRIDES) + "\n")
     run(["uv", "venv", "--python", "3.12", venv])
     run(["uv", "pip", "install", "--python", python, "--only-binary", ":all:", "--overrides", overrides,
-         f"torch @ {TORCH_WHEEL}", *FA4_PACKAGES, *QWEN_PACKAGES, "hf-xet==1.8.0", *PLOT_PACKAGES[:2]])
+         "--constraints", "benchmarks/qwen_image/linux-cu130-py312.txt", f"torch @ {TORCH_WHEEL}",
+         *FA4_PACKAGES, *QWEN_PACKAGES, "hf-xet==1.8.0", *PLOT_PACKAGES[:2]])
     run([python, "-c", "import torch; assert 'B200' in torch.cuda.get_device_name(0); print(torch.__version__, torch.cuda.get_device_name(0))"])
     env["NUNCHUX_ATTNBWD_PISA_CUDA_LIB"] = str(out / "libpisa.so")
     run(["bash", "scripts/build_pisa_cuda.sh", env["NUNCHUX_ATTNBWD_PISA_CUDA_LIB"]])
