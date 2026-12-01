@@ -23,16 +23,16 @@ Massachusetts Institute of Technology, 6.5940, Fall 2026\\ Group 22 \quad \repor
 \begin{document}
 \maketitle
 \begin{abstract}
-Can we train through VC-Attention's low-bit forward pass [1] and still recover the details in a photograph? We tested this on a single Grace Hopper portrait with a pretrained diffusion transformer. We differentiated the mean and residual paths separately, held token assignments fixed, and used straight-through gradients for the two rounding operations. \input{abstractresults}
+Sorting and rounding save work in the VC-Attention inference algorithm [1]. Training through it requires a backward rule. We held the token assignments fixed, differentiated the block mean and residual paths separately, and used straight-through derivatives for the two casts. We then tried to memorize a Grace Hopper portrait with a pretrained diffusion transformer. \input{abstractresults}
 \end{abstract}
 \secname{One portrait, four ways to compute attention}
 
 \subname{What would count as success?}
-The pilot experiments left two questions open. Could the optimizer learn anything useful from a gradient through quantization? And would a faster operator actually finish training sooner? The first is hard to judge from a kernel test alone. We gave a pretrained text-to-image model one prompt and one target, ran exactly 1,000 optimizer steps, and looked at the final decode. The glasses, cap emblem and rows of ribbons give us details to check against the original photograph. We also kept the full loss traces so a single good-looking sample would not settle the question.
+Our project proposal asked whether a model using our backward pass could memorize a prompt and image as cleanly as dense attention. We chose a portrait with details an average loss could miss, including Hopper's glasses, cap emblem and ribbon bars. The model had 1,000 updates. We kept its loss at each update and decoded the prompt seven times with a fixed sampling seed.
 We changed one operation in Qwen-Image [6]. Dense FA2 [2] is the BF16 control: it attends to all the keys. Sparse (FA4) [3] keeps only the chunks its gate selects. PiSA (FA4) [4] computes those retained chunks exactly and estimates what the discarded chunks would have contributed. VC, our prototype, keeps the dense query--key scores and changes the value and softmax-probability paths. For the sparse pair we requested 25\% of the key chunks. With 1,056 joint tokens that means two of nine 128-key chunks (about 22\%). Selecting the short last chunk changes the actual number of tokens retained.
 
 \subname{Qwen-Image single-prompt overfit}
-For the final test we gave pretrained Qwen-Image [6] a single 512-square crop of Grace Hopper and one fixed prompt. We froze the pretrained weights and trained low-rank adapters on the image-attention projections. An assertion counted a call to the selected backend in each of the 60 joint-attention blocks on every forward pass. The four runs shared the same initial adapters, random noise, timesteps, optimizer settings and decoding seed. We timed forward, backward and the optimizer step, including first-step capture or compilation, and excluded checkpoint sampling and file writes between steps. The jobs ran on separate B200 hosts, so wall times can also reflect host variation. At saved checkpoints we decoded the same prompt. With pixel values in $[0,1]$, target $\mathrm{PSNR}=-10\log_{10}(\mathrm{MSE})$ dB. These images let us assess memorization of this portrait.
+We used one 512-by-512 RGB crop, froze Qwen-Image's pretrained weights, and trained low-rank adapters on its image-attention projections. We counted the backend calls in every forward pass to verify that all 60 joint-attention blocks used the intended operator. The arms shared the adapter initialization, target latents, noise draws, timesteps, optimizer and decoding seed. Reported training time includes forward, backward and the optimizer, including first-step capture or compilation. Checkpoint sampling and between-step file writes sit outside that timer. Each arm ran on a separate B200 host. For decoded pixels in $[0,1]$, target $\mathrm{PSNR}=-10\log_{10}(\mathrm{MSE})$ dB. A larger value means smaller average pixel error on this same portrait.
 
 \vspace{.2em}
 \begin{center}
@@ -50,7 +50,7 @@ Take a query with scores $s_i=q^\top k_i/\sqrt d$ and weights $a_i=\exp(s_i)/\su
 \begin{center}\includegraphics[width=.88\linewidth]{value-tiles.pdf}\end{center}
 \figcap{One illustrative value channel. In the first tile the values 7, 8, 10 and 9 share a mean of 8.5. Their centered values are $-1.5,-0.5,1.5,0.5$. The mean stores the common offset that would otherwise use much of the FP8 range.}
 \subname{Working out the two value paths}
-A value appears twice in our implementation: once in a block mean and once in its residual. Before doing any low-precision arithmetic, we cluster the values separately in each head by deterministic Lloyd updates. We apply a stable permutation to both K and V and cut the resulting sequence into 128-key tiles. The mean of the last tile uses the number of keys actually present. We subtract these means and find one E4M3 scale per value channel across the sequence. The score path still takes BF16 Q and K and accumulates in FP32. V-Smooth and ExpCast follow Eqs.\ 6--7 of Li et al.\ [1]. Our prototype decodes their low-bit representations for a BF16 tensor-core product. Native FP8 MMA, fused rotary preprocessing and low-bit Q/K are possible extensions.
+We run deterministic Lloyd updates independently in each head, apply a stable sort to K and V together, and take groups of 128 keys in that order. The short final tile has its own length when we calculate the mean. After subtracting tile means we set one E4M3 residual scale per value channel across keys. Scores still use BF16 queries and keys with FP32 accumulation. V-Smooth and ExpCast follow Eqs.\ 6--7 of Li et al.\ [1]. Our tensor-core products use decoded BF16 operands. Fused rotary preprocessing, native FP8 matrix multiplication and low-bit Q/K would require further implementation work.
 \subname{Forward}
 Let $m_j$ be the maximum score seen through tile $j$ and $L$ the final log-sum-exp of the row. For a score $s_i$ in that tile, ExpCast constructs a byte
 \[
@@ -61,7 +61,7 @@ Let $b_i=\operatorname{decode}_{\rm E4M3}(c_i)\exp(m_j-L)/256$ and let $\hat r_i
 \[
  O=\sum_j\sum_{i\in j}\big(a_i\mu_j+b_i\hat r_i\big).
 \]
-The normalizer and the block-mean contribution both need the exact exponential mass. We therefore still pay for exponentials in this code. The measured training kernel cannot inherit the paper's inference-time softmax speedup just by adopting its byte encoding.
+Both the denominator and the mean path still use exact exponential mass. The byte encoder changes the residual product. It leaves exponential work in the training kernel.
 \subname{Backward}
 We freeze the grouping, running maxima and residual scales for a backward pass. The residual quantizer receives an identity straight-through derivative. ExpCast receives the derivative of the underlying exponential. With upstream output gradient $g$ this gives
 \[
@@ -74,7 +74,7 @@ Multiplying the score adjoints by the original scaled query-key operands gives t
 \]
 The second term is easy to miss. If one value changes, it changes the mean shared by every value in its block. The correction distributes the difference between the two weights over all the keys that supplied that mean. We scatter $dK$ and $dV$ into their original order at the end.
 \subname{Getting the backward kernel to run}
-We saved each row's running maxima so the backward pass could reconstruct the encoded weights that the forward pass had actually used. Each Triton program owns its gradient rows, which avoids atomic writes. That layout initially failed on the B200. The $dK/dV$ kernel asked for 672 tensor-memory columns, and the hardware limit was 512. We changed the execution tile to 32. The operation we were checking still grouped keys into blocks of 128. A tiling change can fix a resource problem and silently change the answer, so we reran the three shape checks before testing on a real Qwen layer.
+Our Triton forward saves the running maxima for backward. For $dK$ and $dV$ each program owns the key rows it writes, which avoids atomic updates. The first version would not compile on B200. It requested 672 tensor-memory columns and the device limit was 512. We cut the execution tile to 32 and left the mathematical grouping at 128 keys. We reran the numerical preflight on the retiled program before feeding it Qwen activations.
 \subname{How we checked the derivative}
 Nudging a value slightly often leaves an FP8 byte unchanged. A finite difference taken directly through that cast would report zero on such a plateau. For our test we instead froze the local rounding offsets and checked the continuous rule that we selected for training. We perturbed each of $Q$, $K$ and $V$ along a unit-norm direction by $+10^{-5}$ and $-10^{-5}$. The two-sided difference, contracted with the same upstream gradient, had to agree with the analytic directional derivative within absolute tolerance $10^{-8}$ and relative tolerance $3\times10^{-6}$. We also compared all entries with an independently derived dense FP64 adjoint (absolute tolerance $6\times10^{-13}$ and relative tolerance $10^{-11}$). Both random and sharply peaked cases passed. Separate tests cover invalid permutations, short final tiles and the byte encoder's edge cases. \href{https://github.com/Jurgis659/TinyML-project/blob/d1bbcf2/tests/attnbwd/test_vc_reference.py}{Finite-difference tests}.
 
@@ -107,15 +107,11 @@ We evaluated three baseline implementations on four noncausal synthetic inputs w
 \input{conclusion}
 One result that initially looked promising came from the earlier PiSA pilot. Its CUDA backward beat dense FA4 at 8,192 tokens on the B300. That comparison involved a different algorithm, a different GPU and eight heads. Our VC result on the B200 used two heads and included its own grouping and mean-restoration work. Carrying the pilot speedup over to VC or to the 1,000-step Qwen run would reverse the conclusion. The appendix preserves the pilot's original units and configuration.
 
-The original RGB target is a U.S. Navy photograph by James S. Davis, distributed with Matplotlib. We kept its crop, prompt and hash alongside the code. The private repository also holds the high-precision rule, finite-difference checks, CUDA adapters and measurements. The fully sharded runs use a different one-GPU reference with the same global work at every rank count. \href{https://commons.wikimedia.org/wiki/File:Grace_hopper.jpg}{Image source}.
+James S. Davis took the original U.S. Navy photograph distributed with Matplotlib. The repository includes the source attribution, crop, prompt and file hash, along with the reference, adapters, finite-difference tests and measurement logs. \href{https://commons.wikimedia.org/wiki/File:Grace_hopper.jpg}{Image source}.
 
 \secname{Contributions and materials}
 \input{contributions}
-The team's \href{https://github.com/Jurgis659/TinyML-project/pull/1}{implementation branch} contains the kernels and experiment commands. The \href{https://github.com/Jurgis659/TinyML-project/pull/2}{validated study branch} packages measured evidence and the presentation. Access requires membership in the project repository. Our team also prepared an \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/demo/index.html}{offline demonstrator} and a \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/demo/walkthrough.mp4}{recorded walkthrough} for reviewing the measurements. Download the HTML to use its controls locally. From the repository root, the VC gradient check can be rerun on a suitable GPU with:
-\begin{verbatim}
-PYTHONPATH=src:tests python benchmarks/proposal_vc_preflight.py \
-  --output /tmp/vc-preflight.json
-\end{verbatim}
+The team's \href{https://github.com/Jurgis659/TinyML-project/pull/1}{implementation branch} contains the kernels and experiment commands. The \href{https://github.com/Jurgis659/TinyML-project/pull/2}{validated study branch} packages measured evidence and the presentation. Access requires membership in the project repository. Our team also prepared an \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/demo/index.html}{offline demonstrator} and a \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/demo/walkthrough.mp4}{recorded walkthrough} for reviewing the measurements. Download the HTML to use its controls locally. The appendix gives the numerical preflight command.
 \section*{References}
 \small
 \source{1}{X.\ Li et al., \emph{VC-Attention: Value Smoothing and Softmax Casting for Low-bit Attention}, 2026}{https://arxiv.org/abs/2609.15810}
@@ -144,8 +140,14 @@ Before implementing the four-way Qwen experiment, we ran a smaller test of the t
 In the optional fully sharded data-parallel study, every update consumes eight global microbatches of 512 queries, regardless of rank count. Timings exclude warmup. We compute speedup as $T_1/T_n$ only for the same method on the same allocation. Machine-to-machine variation prevents a controlled speedup calculation from separately rented hosts.
 \input{scaling}
 \subname{Earlier long-sequence kernel measurements}
-The team's separate B300 experiment measured backward wall time in microseconds, using BF16, one batch item, eight heads, head width 128 and a 25\% keep fraction. CUDA PiSA crossed below dense FA4 at the longer of the two sequences. Sparse FA4 ran faster on both lengths and computed only the retained-block contribution. \href{https://github.com/Jurgis659/TinyML-project/blob/613e89a/docs/backends.md}{Recorded kernel timings}.
+The earlier team B300 pilot used BF16, batch one, eight heads of width 128 and a 25\% keep fraction. CUDA PiSA took less backward wall time than dense FA4 only at the longer of the two lengths shown. Sparse FA4 was quicker at both lengths and computed only the retained-block contribution. Entries below are microseconds. \href{https://github.com/Jurgis659/TinyML-project/blob/613e89a/docs/backends.md}{Recorded kernel timings}.
 \input{b300}
 
 
+\subname{Reproducing the gradient check}
+From the repository root, with the CUDA environment installed, run:
+\begin{verbatim}
+PYTHONPATH=src:tests python benchmarks/proposal_vc_preflight.py \
+  --output /tmp/vc-preflight.json
+\end{verbatim}
 \end{document}

@@ -19,6 +19,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from paired_noise import noise_strata, read_paired
 from PIL import Image
 
 HERE = Path(__file__).resolve().parent
@@ -639,13 +640,37 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
         sampled.append([LABEL[method], *[f"{s['psnr_db']:.2f}" for s in samples]])
     for name in expected[:2]:
         (work / name).write_bytes((folder / name).read_bytes())
-    by_step = {}
-    with (folder / "loss-per-step.csv").open() as stream:
-        for item in csv.DictReader(stream):
-            key = (item["method"], int(item["step"]))
-            assert key not in by_step
-            by_step[key] = item
-    assert len(by_step) == len(CORE) * cfg["requested_steps"]
+    by_step = read_paired(folder / "loss-per-step.csv", cfg["requested_steps"])
+    bins = noise_strata(by_step, cfg["requested_steps"])
+    noise_table = []
+    for group in bins:
+        arms = group["methods"]
+        noise_table.append(
+            [
+                f"{group['lower']:.2f}--{group['upper']:.2f}",
+                group["count"],
+                f"{arms['fa2']['median_loss']:.3f}",
+                f"{arms['pisa-fa4']['median_loss']:.3f}",
+                *[
+                    f"{arms[m]['median_paired_ratio_to_fa2']:.3f}"
+                    for m in ("vc", "sparse-fa4", "pisa-fa4")
+                ],
+            ]
+        )
+    label_to_method = {
+        "Dense FA2": "fa2",
+        "Sparse (FA4)": "sparse-fa4",
+        "PiSA (FA4)": "pisa-fa4",
+        "VC-Attention": "vc",
+    }
+    for item in rows:
+        arm = label_to_method[item["method"]]
+        assert sum(b["methods"][arm]["own_history_excursions"] for b in bins) == int(
+            item["loss_excursion_count"]
+        )
+        assert sum(b["methods"][arm]["steps_above_3x_matched_fa2"] for b in bins) == int(
+            item["steps_over_3x_matched_fa2"]
+        )
     raw_ratios = {}
     for method in CORE:
         ratios = []
@@ -695,6 +720,14 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
         f"At step 759 the noise fraction was {float(by_step['fa2', 759]['sigma']):.3f}. FA2's loss jumped to {float(by_step['fa2', 759]['loss']):.3f} and VC's to {float(by_step['vc', 759]['loss']):.3f}. Both points look alarming in isolation. FA2 was more than 20 times its own preceding 20-step median, while VC was about 18 times its median. Yet VC and FA2 differed by less than one percent on the identical draw. This is why we retained the noise hash for each step and compared paired losses as well as the images.",
         r"\includegraphics[width=\linewidth]{loss-curves.png}",
         r"\figcap{Identical scheduled noise across arms. Faint traces show individual steps and solid curves show the rolling mean.}",
+        r"\subname{Where the excursions occurred}",
+        r"Was step 759 unusual because of VC or because of the denoising task at that step? Training feeds the model $(1-\sigma)z_0+\sigma\epsilon$ and asks it to predict $\epsilon-z_0$. We split the recorded $\sigma$ draws into four equal-width ranges across the sampling interval $[0.02,0.98]$. This was a post hoc description of the existing run. The first three ranges exclude the right endpoint. Every method contributes the same steps to a given row.",
+        table(
+            [r"$\sigma$", "Steps", "FA2 loss", "PiSA loss", "VC/FA2", "Sparse/FA2", "PiSA/FA2"],
+            noise_table,
+        ),
+        r"\figcap{Loss columns are within-bin medians. Ratio columns are medians of per-step ratios on identical draws. All 1,000 steps are included.}",
+        r"Most large excursions in the FA2 and VC curves came at low noise. Of the 197 FA2 losses above three times their own preceding 20-step median, 187 fell in the first bin. VC put 185 of its 193 excursions there. The first 20 steps lack a full history and are excluded from those counts. In that same bin the median paired VC/FA2 ratio was only 1.005. PiSA behaved differently: its median loss stayed close to 1.06 across bins even as the dense median fell from 0.228 to 0.026. At high noise PiSA's median paired ratio reached 40.90. A nearly flat loss curve can therefore conceal a sustained failure to learn. One prompt and one random schedule give us no estimate of how this pattern varies across training runs. \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/report/paired_noise.py}{Analysis code}.",
         r"\subname{Fixed-seed Qwen-Image samples}",
         table(["Method", *[str(n) for n in steps]], sampled),
         r"\figcap{Target PSNR in dB at each saved optimizer step. At step zero each attention operator already runs during sampling. PiSA's slow improvement to 11.01 dB and its persistently high matched-step losses indicate poor target reconstruction under this schedule.}",
