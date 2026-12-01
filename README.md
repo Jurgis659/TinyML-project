@@ -6,6 +6,8 @@ Can value smoothing and FP8 softmax-probability casting work during training? We
 
 The measured prototype had a maximum relative RMS error of 0.176% against its specified FP64 surrogate across the synthetic and captured Qwen activation checks. At 8,192 tokens the B200 backward took 3.523 ms for VC and 1.132 ms for dense FA2. The current prototype passed its gradient checks and was slower than the dense baseline at that length. [Measurements](benchmarks/results/proposal-study) · [Prototype and gradient rule](docs/vc-training-prototype.md) · [Poster](docs/poster/group22.pdf) · [Team proposal](docs/proposal/team-overleaf-export.pdf)
 
+In the 1,000-update Qwen-Image run, VC reached **23.28 dB** target PSNR versus **25.38 dB** for dense FA2, **15.81 dB** for Sparse (FA4) and **11.01 dB** for PiSA (FA4). VC’s mean loss over the last 20 updates was **0.0955**, versus **0.0890** for FA2. This measures memorization of one prompt and target under a shared noise schedule. [Final samples](benchmarks/results/proposal-study/qwen/summary/final-samples.png) · [Loss and timing table](benchmarks/results/proposal-study/qwen/summary/summary.csv)
+
 ## Reproduce the results
 
 From the repository root, with Python 3 and [uv](https://docs.astral.sh/uv/getting-started/installation/) available, regenerate the tables and figures from the bundled measurements on a CPU:
