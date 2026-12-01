@@ -1,0 +1,49 @@
+{
+  "task": "Coordinate-only reconstruction of one grayscale image by attention to learned memory tokens",
+  "method": "PiSA order-2 reference forward + single-pass CUDA backward, 25% keep",
+  "backend": "pisa-single",
+  "backend_version": "team source",
+  "warmup_fwd_bwd_without_updates": 3,
+  "master_parameters_dtype": "float32",
+  "loss_dtype": "float32",
+  "target": "James S. Davis / U.S. Navy, Grace Hopper portrait via Matplotlib sample data",
+  "target_file_sha256": "63eec348fc50f84e4a2cf9b583451b09d0c6418cf619b0a9533b95b8461a58a5",
+  "image_side": 32,
+  "train_pixels": 768,
+  "held_out_pixels": 256,
+  "steps": 1000,
+  "seed": 22026,
+  "batch_pixels": 512,
+  "heads": 2,
+  "head_width": 128,
+  "learned_memory_tokens": 512,
+  "trainable_params": 267265,
+  "device": "cuda",
+  "hardware": "NVIDIA B200",
+  "dtype": "bfloat16",
+  "torch": "2.14.0+cu130",
+  "cuda_build": "13.0",
+  "optimizer": "AdamW lr=0.005, weight_decay=0",
+  "initial": {
+    "train": {
+      "mse": 0.09772663563489914,
+      "psnr_db": 10.099870521183647
+    },
+    "held_out": {
+      "mse": 0.09378752112388611,
+      "psnr_db": 10.278549427250532
+    }
+  },
+  "final": {
+    "train": {
+      "mse": 0.0032563521526753902,
+      "psnr_db": 24.872686352036585
+    },
+    "held_out": {
+      "mse": 0.010158808901906013,
+      "psnr_db": 19.93157209144013
+    }
+  },
+  "training_wall_seconds": 12.881751850945875,
+  "mean_step_wall_ms": 12.881751850945875
+}

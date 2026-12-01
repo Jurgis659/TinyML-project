@@ -21,3 +21,12 @@ done
 ```
 
 Choose fresh output directories for a repeat. Each run saves the initial and final reconstructions, training and held-out PSNR and MSE, hardware and software versions, and mean full-step wall time. Timing includes the forward pass, backward pass and optimizer update. PiSA uses its order-2 reference forward and single-pass CUDA backward with 25% of chunks kept.
+
+## Recorded results
+
+| Method | Training PSNR (dB) | Held-out PSNR (dB) | Full step (ms) |
+| --- | ---: | ---: | ---: |
+| [Dense FA4](b200-matched/measured-fa4/results.json) | 40.16 | 18.64 | 5.28 |
+| [PiSA](b200-matched/measured-pisa/results.json) | 24.87 | 19.93 | 12.88 |
+
+Both measurements used the same B200, image, pixel split, initialization and 1,000-step schedule. The held-out comparison describes one image and one seed. The [poster](../../docs/poster/group22.pdf) also includes separate B300 backward-only measurements.
