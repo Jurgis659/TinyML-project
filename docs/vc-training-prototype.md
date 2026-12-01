@@ -32,3 +32,5 @@ PYTHONPATH=src:tests python benchmarks/proposal_vc_preflight.py --output /tmp/vc
 ```
 
 The GPU check runs the actual tiled forward and backward against separate PyTorch references at FP64 and BF16. It reports relative RMS error, cosine similarity, maximum absolute error, and bitwise repeatability for the output and all three gradients. It covers a single block, unequal sequence lengths with truncated tiles and multiple heads, and a peaked score distribution. Its pass threshold for each tensor is three times its observed BF16 reference error or $5\times10^{-4}$, whichever is larger. Captured Qwen-Image activations, timing, memory, and end-to-end model quality are separate experiments.
+
+On one NVIDIA B200, all twelve tensor checks passed and the repeated runs were bitwise identical. Across the twelve output and gradient comparisons, relative RMS error versus the FP64 VC surrogate ranged from 0.001612 to 0.001686. This checks implementation error for the chosen surrogate. Agreement with ordinary dense attention and downstream training quality need their own measurements. [B200 preflight measurements](evidence/vc-training-preflight-b200.json)

@@ -1,0 +1,229 @@
+{
+  "torch": "2.14.0+cu130",
+  "gpu": "NVIDIA B200",
+  "cases": [
+    {
+      "case": "one-key-tile",
+      "B_NQ_NK_H_D": [
+        1,
+        128,
+        128,
+        2,
+        64
+      ],
+      "query_multiplier": 1.0,
+      "seed": 962,
+      "metrics": {
+        "output": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.00166118714399416,
+            "cosine": 0.9999986209275545,
+            "max_absolute_error": 0.0019283136558867486
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.0016611863383740645,
+            "cosine": 0.9999986209211513,
+            "max_absolute_error": 0.0019283136558867486
+          },
+          "rrmse_limit": 0.004983559015122194,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        },
+        "dQ": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.0016665949695091665,
+            "cosine": 0.9999986113689145,
+            "max_absolute_error": 0.0024771970522277087
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.0016665838369002157,
+            "cosine": 0.9999986114043109,
+            "max_absolute_error": 0.0024771970522277087
+          },
+          "rrmse_limit": 0.004999751510700647,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        },
+        "dK": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.0016810965151363507,
+            "cosine": 0.9999985874414083,
+            "max_absolute_error": 0.003121329188465971
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.0016810902770961172,
+            "cosine": 0.9999985874517867,
+            "max_absolute_error": 0.003121329188465971
+          },
+          "rrmse_limit": 0.005043270831288351,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        },
+        "dV": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.0016460858902549633,
+            "cosine": 0.9999986452112992,
+            "max_absolute_error": 0.001908787406355028
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.001646086594566626,
+            "cosine": 0.9999986452103237,
+            "max_absolute_error": 0.001908787406355028
+          },
+          "rrmse_limit": 0.004938259783699878,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        }
+      }
+    },
+    {
+      "case": "three-partial-tiles",
+      "B_NQ_NK_H_D": [
+        2,
+        133,
+        317,
+        2,
+        128
+      ],
+      "query_multiplier": 1.0,
+      "seed": 963,
+      "metrics": {
+        "output": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.001654526109668439,
+            "cosine": 0.9999986312743947,
+            "max_absolute_error": 0.0017848778875655391
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.0016545151800090388,
+            "cosine": 0.9999986312925659,
+            "max_absolute_error": 0.0017848778875655391
+          },
+          "rrmse_limit": 0.0049635455400271165,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        },
+        "dQ": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.0016611394835616593,
+            "cosine": 0.999998620308346,
+            "max_absolute_error": 0.0015506869612301744
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.0016611390664620822,
+            "cosine": 0.999998620308884,
+            "max_absolute_error": 0.0015506869612301744
+          },
+          "rrmse_limit": 0.004983417199386247,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        },
+        "dK": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.0016613172199865113,
+            "cosine": 0.9999986200124236,
+            "max_absolute_error": 0.0016025757829563059
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.0016613164186168382,
+            "cosine": 0.9999986200131388,
+            "max_absolute_error": 0.0016025757829563059
+          },
+          "rrmse_limit": 0.004983949255850514,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        },
+        "dV": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.0016559206892555094,
+            "cosine": 0.999998629189123,
+            "max_absolute_error": 0.0019104387359288877
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.001655918521609022,
+            "cosine": 0.9999986291857257,
+            "max_absolute_error": 0.0019104387359288877
+          },
+          "rrmse_limit": 0.004967755564827066,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        }
+      }
+    },
+    {
+      "case": "sharply-peaked",
+      "B_NQ_NK_H_D": [
+        1,
+        151,
+        257,
+        2,
+        128
+      ],
+      "query_multiplier": 16.0,
+      "seed": 964,
+      "metrics": {
+        "output": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.0016526047298273997,
+            "cosine": 0.9999986344680414,
+            "max_absolute_error": 0.007813845545435516
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.001652603499614324,
+            "cosine": 0.9999986344805246,
+            "max_absolute_error": 0.007811154454564484
+          },
+          "rrmse_limit": 0.004957810498842972,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        },
+        "dQ": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.0016465922234275752,
+            "cosine": 0.9999986444236089,
+            "max_absolute_error": 0.0038908436733455787
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.0016465005948832305,
+            "cosine": 0.9999986445741833,
+            "max_absolute_error": 0.0038908436733455787
+          },
+          "rrmse_limit": 0.004939501784649691,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        },
+        "dK": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.0016862240601465354,
+            "cosine": 0.9999985784649993,
+            "max_absolute_error": 0.1038402314891087
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.0016861496247785616,
+            "cosine": 0.9999985785169659,
+            "max_absolute_error": 0.1038402314891087
+          },
+          "rrmse_limit": 0.005058448874335685,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        },
+        "dV": {
+          "against_fp64_surrogate": {
+            "rrmse": 0.0016119637480550284,
+            "cosine": 0.9999987008691692,
+            "max_absolute_error": 0.014887642347511054
+          },
+          "bf16_reference_against_fp64": {
+            "rrmse": 0.001611962433865814,
+            "cosine": 0.9999987008695569,
+            "max_absolute_error": 0.014887642347511054
+          },
+          "rrmse_limit": 0.004835887301597442,
+          "rrmse_pass": true,
+          "repeat_bitwise_identical": true
+        }
+      }
+    }
+  ],
+  "pass": true
+}

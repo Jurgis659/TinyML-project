@@ -1,6 +1,8 @@
 """Verify the matched four-way Qwen-Image experiment and render loss and image comparisons from measured outputs."""
 import argparse
 import csv
+import hashlib
+import math
 import json
 from pathlib import Path
 
@@ -16,6 +18,32 @@ MATCH = ("model", "revision", "seed", "target_sha256", "prompt", "trainable_para
          "optimizer", "gradient_clip_norm", "noise_schedule", "torch", "hardware")
 
 
+def verify_pixels(path, result):
+    config = result["config"]
+    target = path / "target.png"
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == config["target_sha256"], "Target file changed"
+    with Image.open(target) as image:
+        assert list(image.size) == config["target_size"]
+        reference = np.asarray(image.convert("RGB"), dtype=np.float64) / 255
+    for sample in result["samples"]:
+        generated = path / f"sample-{sample['step']:05}.png"
+        assert hashlib.sha256(generated.read_bytes()).hexdigest() == sample["sample_sha256"], "Sample file changed"
+        with Image.open(generated) as img:
+            assert img.mode == "RGB" and list(img.size) == config["target_size"]
+            pixels = np.asarray(img, dtype=np.float64) / 255
+        error = pixels - reference
+        mse = float(np.square(error).mean())
+        for key, actual in [("mse", mse), ("mae", float(np.abs(error).mean())),
+                            ("psnr_db", -10 * math.log10(max(mse, 1e-20)))]:
+            assert math.isclose(sample[key], actual, rel_tol=1e-9, abs_tol=1e-12), f"Incorrect logged image {key}"
+
+
+def loss_excursions(loss, window=20, ratio=3.0):
+    """Flag excursions above a trailing median for inspection alongside FA2 on identical timesteps."""
+    return [i + 1 for i in range(window, len(loss))
+            if loss[i] > ratio * np.median(loss[i-window:i])]
+
+
 def load(paths):
     records = {}
     for path in paths:
@@ -26,9 +54,15 @@ def load(paths):
         rows = [json.loads(line) for line in (path / "loss.jsonl").read_text().splitlines()]
         assert len(rows) == result["completed_steps"] == config["requested_steps"]
         assert [r["step"] for r in rows] == list(range(1,len(rows)+1))
-        assert all(np.isfinite(r["loss"]) and r["backend_calls_forward"] == 60 for r in rows)
+        assert all(np.isfinite(r["loss"]) and r["loss"] >= 0 and np.isfinite(r["grad_norm"])
+                   and np.isfinite(r["elapsed_training_seconds"]) and np.isfinite(r["sigma"])
+                   and r["backend_calls_forward"] == 60 for r in rows), "Nonfinite or incomplete training step"
+        tail_mean = float(np.mean([r["loss"] for r in rows[-20:]]))
+        for actual, saved in [(tail_mean, result["average_last_20_loss"]), (rows[-1]["loss"], result["final_loss"]),
+                              (rows[-1]["elapsed_training_seconds"], result["training_seconds"])]:
+            assert math.isclose(actual, saved, rel_tol=1e-9, abs_tol=1e-12), "Run summary disagrees with loss log"
         assert all(b["elapsed_training_seconds"] > a["elapsed_training_seconds"] for a,b in zip(rows,rows[1:]))
-        assert all((path / f"sample-{s['step']:05}.png").is_file() for s in result["samples"])
+        verify_pixels(path, result)
         records[method] = (path,result,rows)
     assert set(records) == set(METHODS), "A complete report requires all four measured methods."
     cfg = records["fa2"][1]["config"]
@@ -44,6 +78,7 @@ def report(records, out):
     out.mkdir(parents=True, exist_ok=True)
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), constrained_layout=True)
     summary = []
+    excursions = {}
     base = records["fa2"][1]["average_last_20_loss"]
     for method, label in METHODS.items():
         _, result, rows = records[method]
@@ -54,11 +89,15 @@ def report(records, out):
         for ax,x in zip(axes,xs):
             line, = ax.plot(x[window-1:], smooth, label=label)
             ax.plot(x, loss, color=line.get_color(), alpha=.12, linewidth=.5)
-        summary.append(dict(method=label, mean_final_20_loss=result["average_last_20_loss"],
+        excursions[method] = loss_excursions(loss)
+        summary.append(dict(method=label, loss_excursion_count=len(excursions[method]), mean_final_20_loss=result["average_last_20_loss"],
                             final_20_relative_to_fa2=result["average_last_20_loss"]/base,
                             worst_loss=float(loss.max()), final_image_psnr_db=result["samples"][-1]["psnr_db"],
                             final_image_mae=result["samples"][-1]["mae"], training_seconds=result["training_seconds"],
                             peak_cuda_gib=result["peak_cuda_bytes"]/2**30))
+    (out / "loss-excursions.json").write_text(json.dumps(
+        {"definition": "loss > 3x median of preceding 20 steps; first 20 steps excluded", "steps": excursions},
+        indent=2) + "\n")
     for ax,x in zip(axes,["Optimizer step", "Training wall time (s)"]):
         ax.set_xlabel(x)
         ax.set_ylabel("Flow-matching MSE")
