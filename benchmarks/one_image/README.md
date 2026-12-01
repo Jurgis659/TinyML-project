@@ -57,3 +57,9 @@ python benchmarks/one_image/modal_scaling.py --methods fa4 pisa-single --output 
 The first command uploads the independent FA4 experiment files. The second also builds the PiSA library from an explicit allowlist in Git commit `613e89a0423065335070ddf2260136567f2556e3`. Use that option only in a workspace authorized to receive the team code. The pinned commit must be present in local Git history. A previously verified archive may also be supplied with `--pisa-archive`.
 
 The default sweep reserves one eight-B200 container and measures 1, 2, 4 and 8 ranks in sequence. Allow up to 1,800 seconds for the GPU function, or set `--timeout-seconds` between 60 and 1,800. For a short one-GPU hardware check use `--allocated 1 --workers 1 --steps 2 --timeout-seconds 300`. Supply a new local output directory for each attempt. The local `run.json` records the run ID and Modal volume name. Per-configuration results and logs are committed to the volume as each command finishes, and successful results are copied locally.
+
+## Relation to the team proposal
+
+The [team's Overleaf proposal](../../docs/proposal/team-overleaf-export.pdf) names VC-Attention backward as the prototype and dense FA2, Sparse (FA4), and PiSA (FA4) as the three baselines. Its final study calls for four matched single-prompt Qwen-Image fine-tuning runs. This directory contains a separate coordinate-reconstruction experiment with dense FA4 and the team's single-pass PiSA CUDA kernel. Its output does not establish the proposed VC-Attention or Qwen-Image results.
+
+The PDF is a November 30 export of the team's Overleaf project. Its header says Group 28. Its bytes have not been compared with the file sent through the course submission form.
