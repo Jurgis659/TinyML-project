@@ -1,0 +1,32 @@
+{
+  "hardware": "NVIDIA B200",
+  "single_host": true,
+  "torch": "2.14.0+cu130",
+  "training_steps": 1000,
+  "warmup_passes": 3,
+  "seed": 22026,
+  "global_microbatches": 8,
+  "queries_per_microbatch": 512,
+  "head_width": 128,
+  "attention_dtype": "bfloat16",
+  "rows": [
+    {
+      "backend": "fa4",
+      "gpu_count": 4,
+      "milliseconds_per_step": 3.723749118999997,
+      "speedup": null,
+      "pixel_queries_per_second": 1099966.691929012,
+      "training_psnr_db": 45.95012254992804,
+      "held_out_psnr_db": 18.492370375192095
+    },
+    {
+      "backend": "pisa-single",
+      "gpu_count": 4,
+      "milliseconds_per_step": 8.777715815000008,
+      "speedup": null,
+      "pixel_queries_per_second": 466636.20540100575,
+      "training_psnr_db": 20.904005180429095,
+      "held_out_psnr_db": 17.166174433118666
+    }
+  ]
+}
