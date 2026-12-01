@@ -1,0 +1,108 @@
+{
+  "torch": "2.14.0+cu130",
+  "cuda_build": "13.0",
+  "seed": 22026,
+  "hardware": "NVIDIA B200",
+  "device": "cuda",
+  "mode": "numerics",
+  "method": "sparse-fa4",
+  "keep_fraction": 0.5,
+  "method_label": "sparse-fa4",
+  "comparisons": {
+    "out": {
+      "kernel_vs_surrogate_fp64": {
+        "rrmse": 0.002312685565098002,
+        "cosine": 0.9999973257758233,
+        "max_abs": 0.0017825860518702052
+      },
+      "plain_bf16_vs_surrogate_fp64": {
+        "rrmse": 0.005933373975854184,
+        "cosine": 0.99998239740543,
+        "max_abs": 0.006701130305189484
+      },
+      "rrmse_over_bf16_floor": 0.38977579611692376,
+      "kernel_vs_dense_fp64": {
+        "rrmse": 1.0070764976117597,
+        "cosine": 0.7023315847231536,
+        "max_abs": 0.27187610369179804
+      },
+      "automatic_choices_match_fixed": true,
+      "two_automatic_runs_bitwise_equal": true,
+      "repeat_max_abs": 0.0
+    },
+    "dq": {
+      "kernel_vs_surrogate_fp64": {
+        "rrmse": 0.002364469694517691,
+        "cosine": 0.9999972046734201,
+        "max_abs": 0.002731187374684474
+      },
+      "plain_bf16_vs_surrogate_fp64": {
+        "rrmse": 0.0064405304589052696,
+        "cosine": 0.9999792841149626,
+        "max_abs": 0.014449937374684474
+      },
+      "rrmse_over_bf16_floor": 0.3671234395372446,
+      "kernel_vs_dense_fp64": {
+        "rrmse": 0.9888753402129393,
+        "cosine": 0.7124224539342299,
+        "max_abs": 0.36012435586447716
+      },
+      "automatic_choices_match_fixed": false,
+      "two_automatic_runs_bitwise_equal": false,
+      "repeat_max_abs": 1.9073486328125e-06
+    },
+    "dk": {
+      "kernel_vs_surrogate_fp64": {
+        "rrmse": 0.0023467489598497917,
+        "cosine": 0.9999972464088017,
+        "max_abs": 0.002120445886906408
+      },
+      "plain_bf16_vs_surrogate_fp64": {
+        "rrmse": 0.0064512910288599965,
+        "cosine": 0.9999792251190504,
+        "max_abs": 0.011358271167820955
+      },
+      "rrmse_over_bf16_floor": 0.36376423716610473,
+      "kernel_vs_dense_fp64": {
+        "rrmse": 0.9886360729404478,
+        "cosine": 0.7118379064105635,
+        "max_abs": 0.3715941819657035
+      },
+      "automatic_choices_match_fixed": true,
+      "two_automatic_runs_bitwise_equal": true,
+      "repeat_max_abs": 0.0
+    },
+    "dv": {
+      "kernel_vs_surrogate_fp64": {
+        "rrmse": 0.0023278974726930147,
+        "cosine": 0.9999972906001007,
+        "max_abs": 0.0024346766043570334
+      },
+      "plain_bf16_vs_surrogate_fp64": {
+        "rrmse": 0.005745722868456751,
+        "cosine": 0.9999834933299848,
+        "max_abs": 0.008020559119723158
+      },
+      "rrmse_over_bf16_floor": 0.40515310710038943,
+      "kernel_vs_dense_fp64": {
+        "rrmse": 0.9797480872469915,
+        "cosine": 0.7176229435635684,
+        "max_abs": 0.3556233691480765
+      },
+      "automatic_choices_match_fixed": true,
+      "two_automatic_runs_bitwise_equal": true,
+      "repeat_max_abs": 0.0
+    }
+  },
+  "shape_bshd": [
+    1,
+    1024,
+    2,
+    128
+  ],
+  "mean_dense_top_probability_first_32_queries": 0.01543742980872723,
+  "floor_definition": "BF16 reference tensors and autocast matmuls, with reference normalization/accumulators.",
+  "input_source": {
+    "case": "random"
+  }
+}
