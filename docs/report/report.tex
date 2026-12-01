@@ -1,35 +1,27 @@
-\documentclass[10pt,letterpaper]{article}
+\documentclass{article}
+\usepackage[preprint,nonatbib]{neurips_2026}
+\usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
-\usepackage{lmodern,microtype,amsmath,amssymb,graphicx,booktabs,xcolor,fancyhdr,geometry,hyperref}
-\geometry{left=.86in,right=.86in,top=.79in,bottom=.78in,headheight=14pt,headsep=.18in,footskip=.36in}
+\usepackage{amsmath,amsfonts,amssymb,graphicx,booktabs,hyperref,url,microtype,xcolor}
 \definecolor{ink}{HTML}{173D40}
 \definecolor{teal}{HTML}{12766F}
-\definecolor{muted}{HTML}{5D6970}
+\definecolor{muted}{HTML}{505D63}
 \hypersetup{colorlinks=true,linkcolor=teal,urlcolor=teal,citecolor=teal,pdftitle={Training with VC-Attention},pdfauthor={MIT 6.5940 Group 22}}
-\setlength{\parindent}{0pt}
-\setlength{\parskip}{.44em}
-\linespread{1.08}
-\pagestyle{fancy}\fancyhf{}
-\fancyhead[L]{\footnotesize\sffamily\color{muted} MIT 6.5940 \quad TinyML and Efficient Deep Learning}
-\fancyhead[R]{\footnotesize\sffamily\color{muted} Fall 2026}
-\fancyfoot[L]{\footnotesize\sffamily\color{muted} Training with VC-Attention}
-\fancyfoot[R]{\footnotesize\sffamily\color{muted} \thepage}
-\renewcommand{\headrulewidth}{.3pt}
-\newcommand{\secname}[1]{\par\vspace{.24em}{\Large\bfseries\sffamily\color{ink}#1}\par}
-\newcommand{\subname}[1]{\par\vspace{.25em}{\large\bfseries\sffamily\color{ink}#1}\par}
-\newcommand{\figcap}[1]{{\small\sffamily\color{muted}#1}\par}
-\newcommand{\ruleline}{\textcolor{teal}{\rule{\linewidth}{.7pt}}\par}
-\newcommand{\source}[3]{\noindent\makebox[1.5em][l]{[#1]}#2. \href{#3}{Source}.\par}
+\newcommand{\secname}[1]{\section{#1}}
+\newcommand{\subname}[1]{\subsection{#1}}
+\newcommand{\figcap}[1]{\par{\small #1}\par}
+\newcommand{\source}[3]{\par\noindent\makebox[1.5em][l]{[#1]}#2. \href{#3}{Source}.\par}
+\newsavebox{\reporttable}
 \input{stage}
+\title{Training with VC-Attention: A Backward-Pass Prototype}
+\author{Sarunyu Thongjarast \qquad Xin Qi Liu \\ Vasawat Rawangwong \qquad Jurgis Kemeklis \\
+Massachusetts Institute of Technology, 6.5940, Fall 2026\\ Group 22 \quad \reportstage}
 \begin{document}
-{\footnotesize\sffamily\bfseries\color{teal} GROUP 22 \quad PROJECT REPORT \quad \reportstage}\par
-\vspace{.55em}
-{\fontsize{29}{33}\selectfont\sffamily\bfseries\color{ink} Training with VC-Attention}\par
-{\large\sffamily A backward-pass prototype for value-smoothed attention}\par
-{\small Sarunyu Thongjarast \quad Xin Qi Liu \quad Vasawat Rawangwong \quad Jurgis Kemeklis}\par
-\ruleline
-\subname{Abstract}
+\maketitle
+\begin{abstract}
 VC-Attention [1] reduces the cost of inference by grouping similar value vectors, smoothing them within each block and directly casting softmax weights into FP8. Training raises a separate question. What gradient should pass through the grouping and quantization, and how does that choice affect learning? We implement a noncausal training prototype that holds the grouping fixed and defines straight-through derivatives for both quantizers. A separately derived FP64 adjoint and directional finite differences check this rule on random and sharply peaked scores. \input{abstractresults}
+\end{abstract}
+\secname{Introduction}
 
 \subname{Contribution and controls}
 Our contribution is a training-time derivative for the quantized residual path and the exact block-mean restoration path, together with a tiled GPU implementation and matched controls. The derivative adds a block-mean correction to the value gradient so the quantized residual weight and the exact softmax weight can differ without losing the contribution of the mean.
@@ -40,7 +32,7 @@ For one query row, conventional attention forms scores $s_i=q^\top k_i/\sqrt d$ 
 
 \begin{center}\includegraphics[width=.88\linewidth]{value-tiles.pdf}\end{center}
 \figcap{Figure 1. An illustrative value channel after grouping. Tile means (horizontal bars) carry large offsets. The residual amplitudes shrink after subtracting each tile's mean. In the full operator the same permutation moves keys and values together.}
-\newpage\secname{A surrogate gradient for VC}
+\secname{A surrogate gradient for VC}
 The implementation groups values independently by head with deterministic Lloyd updates, stably reorders the keys and values, and uses tiles of 128 keys. We retain BF16 query and key operands and accumulate score products in FP32. After subtracting tile means, we determine one E4M3 scale per value channel across keys. The final partial tile uses its actual length. The GPU decodes those FP8 representations for BF16 tensor-core products. The measured implementation does not execute native FP8 MMA. These choices implement the V-Smooth and ExpCast paths from the inference paper [1, Eqs.\ 6--7]. The scope excludes a fused rotary embedding or a low-bit query-key product.
 \subname{Forward}
 Let $m_j$ be the maximum score seen through tile $j$ and $L$ the final log-sum-exp of the row. For a score $s_i$ in that tile, ExpCast constructs a byte
@@ -67,7 +59,7 @@ The broadcast mean term restores the derivative lost when centering the values. 
 \subname{Independent checks}
 The local FP64 tests cover separately derived dense adjoints and numerical directional derivatives in each of $Q,K,V$. They perturb the continuous local surrogate with the quantization offsets frozen. Perturbing the literal discrete byte cast would instead measure plateaus. We also test invalid permutations, sharply peaked rows, partial tiles, and the byte encoder's edge cases.
 
-\newpage
+
 \secname{Evaluation design}
 \subname{Numerical fidelity and runtime}
 On identical BF16 inputs, we compare the output, $dQ$, $dK$ and $dV$ against each method's own high-precision rule. For a candidate tensor $X$ and reference $R$, relative RMS error is $\|X-R\|_2/\|R\|_2$. Cosine similarity is $\langle X,R\rangle/(\|X\|_2\|R\|_2)$. Running a plain BF16 implementation of the same rule gives a rounding-error floor. Comparison against dense FP64 attention measures a different effect, the combined approximation and implementation error. Repeated runs use identical inputs, seeds and upstream gradients. We test synthetic ordinary inputs, sharply peaked attention, and the separately defined fixture of valid rotary-positioned activations from a pretrained Qwen-Image block [6].
@@ -88,9 +80,13 @@ The final experiment uses the pretrained Qwen-Image diffusion transformer [6] an
 \figcap{The 512$\times$512 RGB target is a center crop of the original photograph. Its text and pixels are fixed in the repository for all four arms.}
 \end{minipage}
 \end{center}
-\newpage\secname{B200 implementation checks}
+\secname{B200 implementation checks}
 \subname{VC-Attention backward}
 \input{vccheck}
+\subname{Separating the approximation terms}
+We switched on each numerical component separately in the FP64 reference, using BF16 inputs promoted to FP64. V-Smooth alone quantizes grouped value residuals and retains exact probability weights. ExpCast alone quantizes the numerator weights on the original ungrouped values. In the combined prototype, ExpCast multiplies the residual path and exact mass weights the restored means.
+\input{ablation}
+\figcap{Output relative RMS error in percent against the dense FP64 control, whose error is zero by construction. On the sharply peaked example the two-component error closely follows the V-Smooth term. The captured Qwen sample shows measurable error from both components.}
 \subname{Dense and sparse proposal baselines}
 We evaluated three baseline implementations on four noncausal synthetic inputs with sequence lengths 128, 269, 512 and 777. The last test increased the scale of queries and keys to sharpen the attention probabilities. For every output, query gradient, key gradient and value gradient we compared the actual CUDA implementation with its corresponding high-precision rule. A separate BF16 calculation of that rule characterizes rounding on the same inputs.
 \input{baselinechecks}
@@ -102,7 +98,32 @@ We separately reconstructed Algorithms 1 and 2 of SageBwd [5]. The published rul
 \figcap{Largest relative $L_2$ error over output and three gradients. The first error compares our GPU reconstruction with its oracle. The second compares the quantized rule with dense FP64. Equal cases count repeated runs that agreed bitwise. The reconstruction's measured times cannot establish the speed of the authors' implementation.}
 \input{studyresults}
 
-\newpage
+
+\secname{Interpretation and reproducibility}
+\input{conclusion}
+The study distinguishes surrogate fidelity, operator approximation and end-to-end task behavior. For example, a small gradient error against a method-specific reference can coexist with a systematic difference from dense attention. Likewise, a faster backward at one sequence length may be outweighed by preprocessing, forward time or communication at the workload used for training.
+
+The repository includes the high-precision reference, finite-difference tests, backend adapters, benchmark commands, frozen prompt and target, and the run output schemas. The scaling comparison uses its own one-GPU fixed-work baseline. Independent implementations are labeled where the upstream training kernel was unavailable. The source portrait is the U.S. Navy photograph by James S. Davis, distributed in Matplotlib's sample dataset. \href{https://commons.wikimedia.org/wiki/File:Grace_hopper.jpg}{Image source}.
+
+\secname{Contributions and materials}
+\input{contributions}
+The team's \href{https://github.com/Jurgis659/TinyML-project/pull/1}{review branch} contains the implementation and experiment commands. Access requires membership in the project repository. From the repository root, the VC gradient check can be rerun on a suitable GPU with:
+\begin{verbatim}
+PYTHONPATH=src:tests python benchmarks/proposal_vc_preflight.py \
+  --output /tmp/vc-preflight.json
+\end{verbatim}
+\section*{References}
+\small
+\source{1}{X.\ Li et al., \emph{VC-Attention: Value Smoothing and Softmax Casting for Low-bit Attention}, 2026}{https://arxiv.org/abs/2609.15810}
+\source{2}{T.\ Dao, \emph{FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning}, 2023}{https://arxiv.org/abs/2307.08691}
+\source{3}{T.\ Zadouri et al., \emph{FlashAttention-4: Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware Scaling}, 2026}{https://arxiv.org/abs/2603.05451}
+\source{4}{H.\ Li et al., \emph{PISA: Piecewise Sparse Attention Is Wiser for Efficient Diffusion Transformers}, 2026}{https://arxiv.org/abs/2602.01077}
+\source{5}{J.\ Zhang et al., \emph{SageBwd: A Trainable Low-bit Attention}, 2026}{https://arxiv.org/abs/2603.02170}
+\source{6}{C.\ Wu et al., \emph{Qwen-Image Technical Report}, 2025}{https://arxiv.org/abs/2508.02324}
+\normalsize
+\vspace{.65em}
+\textbf{Acknowledgment.} We used AI assistance for drafting, implementation, and analysis.
+\clearpage\appendix
 \secname{Exploratory baseline experiments}
 Before implementing the four-way Qwen experiment, we ran a smaller test of the team's single-pass CUDA PiSA baseline. We fitted a coordinate-only network to a 32$\times$32 grayscale version of the portrait. Each step drew pixels from 768 training locations. The remaining 256 coordinates belonged to the same image. Dense FA4 and CUDA PiSA shared initialization, seed and optimizer for 1,000 B200 steps. PiSA's full step includes its reference forward and CUDA backward.
 \begin{center}
@@ -117,22 +138,5 @@ In the optional fully sharded data-parallel study, every update consumes eight g
 The team's separate B300 experiment measured backward wall time in microseconds, using BF16, one batch item, eight heads, head width 128 and a 25\% keep fraction. CUDA PiSA crossed below dense FA4 at the longer of the two sequences. Sparse FA4 ran faster on both lengths and computed only the retained-block contribution. \href{https://github.com/Jurgis659/TinyML-project/blob/613e89a/docs/backends.md}{Recorded kernel timings}.
 \input{b300}
 
-\newpage
-\secname{Interpretation and reproducibility}
-\input{conclusion}
-The study distinguishes surrogate fidelity, operator approximation and end-to-end task behavior. For example, a small gradient error against a method-specific reference can coexist with a systematic difference from dense attention. Likewise, a faster backward at one sequence length may be outweighed by preprocessing, forward time or communication at the workload used for training.
 
-The repository includes the high-precision reference, finite-difference tests, backend adapters, benchmark commands, frozen prompt and target, and the run output schemas. The scaling comparison uses its own one-GPU fixed-work baseline. Independent implementations are labeled where the upstream training kernel was unavailable. The source portrait is the U.S. Navy photograph by James S. Davis, distributed in Matplotlib's sample dataset. \href{https://commons.wikimedia.org/wiki/File:Grace_hopper.jpg}{Image source}.
-
-\subname{References}
-\small
-\source{1}{X.\ Li et al., \emph{VC-Attention: Value Smoothing and Softmax Casting for Low-bit Attention}, 2026}{https://arxiv.org/abs/2609.15810}
-\source{2}{T.\ Dao, \emph{FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning}, 2023}{https://arxiv.org/abs/2307.08691}
-\source{3}{T.\ Zadouri et al., \emph{FlashAttention-4: Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware Scaling}, 2026}{https://arxiv.org/abs/2603.05451}
-\source{4}{H.\ Li et al., \emph{PISA: Piecewise Sparse Attention Is Wiser for Efficient Diffusion Transformers}, 2026}{https://arxiv.org/abs/2602.01077}
-\source{5}{J.\ Zhang et al., \emph{SageBwd: A Trainable Low-bit Attention}, 2026}{https://arxiv.org/abs/2603.02170}
-\source{6}{C.\ Wu et al., \emph{Qwen-Image Technical Report}, 2025}{https://arxiv.org/abs/2508.02324}
-\normalsize
-\vspace{.65em}
-\textbf{Acknowledgment.} We used AI assistance for drafting, implementation, and analysis.
 \end{document}

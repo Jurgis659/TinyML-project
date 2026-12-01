@@ -10,6 +10,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 from benchmarks.study_evaluation import summarize as sweep
 from benchmarks.qwen_image import summarize as qwen
 
@@ -87,6 +88,22 @@ def component_measures():
             for case, entry in raw["cases"].items()}
 
 
+def forward_fixture():
+    import torch
+    from nunchux.attnbwd.backends.vc_reference import vc_attention_reference
+
+    generator = torch.Generator().manual_seed(22026)
+    queries, keys, values = [torch.randn(1, count, 1, 64, generator=generator).to(torch.bfloat16)
+                              for count in (3, 256, 256)]
+    scales = (1, 4)
+    expected = {str(scale): vc_attention_reference(queries.double()*scale, keys.double(), values.double())[0,:,0,:].tolist()
+                for scale in scales}
+    def pack(tensor):
+        return base64.b64encode(tensor.view(torch.uint16).numpy().astype("<u2").tobytes()).decode("ascii")
+    return dict(q=pack(queries), k=pack(keys), v=pack(values), rows=256, width=64,
+                tile=128, expected=expected, seed=22026)
+
+
 def qwen_samples(paths):
     if not paths:
         return {}
@@ -111,12 +128,15 @@ def main():
         assert cfg["single_host"] and cfg["hardware"] == "NVIDIA B200"
         sites[path.parent.name] = [{k: r.get(k) for k in ("backend","gpu_count","milliseconds_per_step","speedup")}
                                    for r in cfg["rows"]]
-    payload = dict(checks=checks, components=component_measures(), timings=timings, toys=toys, scaling=sites,
+    published_runs = [ROOT / "benchmarks/results/proposal-study/qwen" / m for m in qwen.METHODS]
+    qwen_paths = args.qwen_runs or (published_runs if all((p/"results.json").is_file() for p in published_runs) else None)
+    payload = dict(checks=checks, components=component_measures(), fixture=forward_fixture(), timings=timings, toys=toys, scaling=sites,
                    target=photo(ROOT / "benchmarks/qwen_study_inputs/target.png"),
                    prompt=(ROOT / "benchmarks/qwen_study_inputs/prompt.txt").read_text().strip(),
-                   samples=qwen_samples(args.qwen_runs))
+                   samples=qwen_samples(qwen_paths))
     template = Path(__file__).with_name("template.html").read_text()
-    assert template.count("__EVIDENCE__") == 1
+    assert template.count("__EVIDENCE__") == template.count("__FORWARD_CODE__") == 1
+    template = template.replace("__FORWARD_CODE__", Path(__file__).with_name("forward.js").read_text())
     result = template.replace("__EVIDENCE__", json.dumps(payload,separators=(",",":"),allow_nan=False).replace("<","\\u003c"))
     args.output.write_text(result)
     print(f"Built {args.output} with {len(checks)} numerical configurations, {len(timings)} timing records, "

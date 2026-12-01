@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import os
 import statistics
 import subprocess
 import tempfile
@@ -39,8 +40,10 @@ def emit(work, name, value):
 def table(headers, rows):
     cols = "l" + "r" * (len(headers) - 1)
     line = lambda cells: " & ".join(map(str, cells)) + r"\\"
-    return "\n".join([r"\begin{center}\small\begin{tabular}{" + cols + "}", r"\toprule",
-                      line(headers), r"\midrule", *map(line, rows), r"\bottomrule\end{tabular}\end{center}"])
+    return "\n".join([r"\begin{center}\sbox{\reporttable}{\small\begin{tabular}{" + cols + "}", r"\toprule",
+                      line(headers), r"\midrule", *map(line, rows), r"\bottomrule\end{tabular}}",
+                      r"\ifdim\wd\reporttable>\linewidth\resizebox{\linewidth}{!}{\usebox{\reporttable}}",
+                      r"\else\usebox{\reporttable}\fi\end{center}"])
 
 
 def pilot(work):
@@ -126,6 +129,11 @@ def kernel_checks(work):
     assert all(v["repeat_bitwise_identical"] and v["rrmse_pass"] for v in metrics)
     worst=100*max(v["against_fp64_surrogate"]["rrmse"] for v in metrics)
     emit(work,"vccheck",f"The VC GPU preflight compared {len(metrics)} output or gradient tensors against the FP64 surrogate on {len(vc_check['cases'])} test shapes. The largest relative RMS error was {worst:.3f}\\%. All tested VC tensors repeated bitwise in that check.")
+    ablation=read(ROOT/"benchmarks/results/proposal-study/vc-ablation/metrics.json")
+    rows=[]
+    for name,r in ablation["cases"].items():
+        rows.append([name]+[f"{100*r['vs_dense_fp64'][v]['out']['rrmse']:.3f}" for v in ("v_smooth","expcast","both")])
+    emit(work,"ablation",table(["Case","V-Smooth only","ExpCast only","Combined"],rows))
     controls=read(ROOT/"benchmarks/results/proposal-baselines/b200-preflight.json")
     sage=read(ROOT/"benchmarks/results/sagebwd/b200-oracle-check.json")
     assert "B200" in controls["gpu"] and "B200" in sage["device"]
@@ -200,7 +208,7 @@ def numerical_table(records):
                             f"{cs['dq']['kernel_vs_dense_fp64']['cosine']:.5f}",
                             f"{100*max(z['kernel_vs_surrogate_fp64']['rrmse'] for z in cs.values()):.3f}"])
         text.extend([r"\subname{An activation sample from Qwen-Image}",
-                     f"We sampled {captured[0]['shape_bshd'][1]} of {meta['unmasked_tokens']:,} valid joint tokens from block {meta['layer']} before the first parameter update in the Sparse (FA4) arm. The attention vectors are real post-normalization, post-rotary activations. Two heads of width 128 and one shared synthetic upstream gradient isolate a single vector--Jacobian product.",
+                     f"We sampled {captured[0]['shape_bshd'][1]} of {meta['unmasked_tokens']:,} valid joint tokens from block {meta['layer']} before the first parameter update in the Sparse (FA4) arm. The attention vectors are real post-normalization, post-rotary activations. Subsampling keys changes the softmax denominator. Two heads of width 128 and a shared synthetic upstream gradient therefore probe a shorter attention problem drawn from this layer.",
                      table(["Method",r"Keep (\%)",r"Out/dense err. (\%)","$dQ$ cosine",r"Max rule err. (\%)"],caprows),
                      r"\figcap{All arms use the same captured tensors. Sparse fractions are requested fractions. The rule-error maximum covers output, $dQ$, $dK$ and $dV$.}"])
     return text
@@ -241,7 +249,7 @@ def timing_plot(work, records):
     heads=base_rows[0]["shape_bshd"][2]
     samples=sum(len(s["wall_us"]) for r in all_rows for s in r["timing"].values())
     return [r"\newpage\secname{Kernel time and memory}",
-            f"The B200 sweep covered {len(all_rows)} method, sequence-length and density combinations, with {samples:,} synchronized samples over three timing phases. Inputs had batch size one, {heads} heads and width 128. Dense methods used all keys.",
+            f"The B200 sweep covered {len(all_rows)} method, sequence-length and density combinations, with {samples:,} synchronized samples over three timing phases. Each phase used {base_rows[0]['warmup']} warmups and {base_rows[0]['repetitions']} measured calls. Inputs had batch size one, {heads} heads and width 128. Dense methods used all keys.",
             r"\includegraphics[width=\linewidth]{timing.pdf}",
             r"\figcap{B200 latency on a log scale. Sparse arms use a 25\% keep fraction where measured. Combined calls include grouping and preprocessing.}",
             table(["Method",r"Keep (\%)","Fwd (ms)","Bwd (ms)","Both (ms)","Peak (MiB)"],metrics),
@@ -306,12 +314,14 @@ def main():
     p.add_argument("--qwen-summary",type=Path,help="Output from benchmarks/qwen_image/summarize.py")
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
-    records=load_sweeps(args.data)
+    records=load_sweeps(args.data or [ROOT/"benchmarks/results/proposal-study"])
     dest=args.output.resolve()
     dest.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory() as t:
         work=Path(t)
         (work/"report.tex").write_bytes((HERE/"report.tex").read_bytes())
+        shutil.copyfile(HERE/"neurips_2026.sty", work/"neurips_2026.sty")
+        shutil.copyfile(HERE/"contributions.tex", work/"contributions.tex")
         shutil.copyfile(ROOT/"benchmarks/qwen_study_inputs/target.png",work/"qwen-target.png")
         pilot(work)
         kernel_checks(work)
@@ -336,11 +346,18 @@ def main():
         if parts: parts=[r"\newpage\secname{Numerical results}",*parts]
         parts+=timing_plot(work,records)+toy_table(work,records)
         if args.qwen_summary: parts+=qwen_panels(work,args.qwen_summary)
-        emit(work,"studyresults","\n".join(parts))
+        emit(work,"studyresults","\n".join(parts).replace(r"\newpage",""))
         if not args.qwen_summary:
             interpretation += " A conclusion about the final memorization task awaits the four matched Qwen-Image loss records and decoded outputs."
         emit(work,"conclusion",interpretation)
-        subprocess.run(["pdflatex","-halt-on-error","-interaction=batchmode","report.tex"],cwd=work,check=True)
+        environment=os.environ.copy()
+        if (HERE/".texlocal").is_dir():
+            environment["TEXINPUTS"]=str(HERE/".texlocal")+os.pathsep+environment.get("TEXINPUTS","")
+        built=subprocess.run(["pdflatex","-no-shell-escape","-halt-on-error","-interaction=nonstopmode","report.tex"],cwd=work,
+                             env=environment,capture_output=True,text=True,errors="replace")
+        if built.returncode:
+            raise RuntimeError(built.stdout[-1700:])
+        assert "Output written on report.pdf" in built.stdout
         dest.write_bytes((work/"report.pdf").read_bytes())
 
 
