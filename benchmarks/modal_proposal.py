@@ -1,7 +1,6 @@
 """Modal entry points for the team proposal. Calling a remote entry point spends workspace credits."""
 
 import argparse
-import fnmatch
 import hashlib
 import json
 import os
@@ -12,63 +11,23 @@ from pathlib import Path
 import modal
 
 
-MODEL_ID = "Qwen/Qwen-Image"
-REVISION = "75e0b4be04f60ec59a75f475837eced720f823b6"
 MODEL_VOLUME = "tinyml-jurgis-qwen-image-weights"
 RESULT_VOLUME = "tinyml-jurgis-proposal-results"
 MODEL_ROOT = Path("/models/Qwen-Image")
-MODEL_FILES = ("LICENSE", "README.md", "model_index.json", "scheduler/*", "text_encoder/*",
-               "tokenizer/*", "transformer/*", "vae/*")
 HERE = Path(__file__).resolve().parent
 
 
 def cache_model():
-    from huggingface_hub import HfApi, snapshot_download
+    from qwen_snapshot import cache_model as download
 
-    manifest_path = MODEL_ROOT / "verified-snapshot.json"
-    model_volume = modal.Volume.from_name(MODEL_VOLUME)
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text())
-        assert manifest["repo"] == MODEL_ID and manifest["revision"] == REVISION
-        assert all((MODEL_ROOT / row["path"]).stat().st_size == row["bytes"] for row in manifest["files"])
-        return manifest
-
-    metadata = HfApi(token=False).model_info(MODEL_ID, revision=REVISION, files_metadata=True)
-    assert metadata.sha == REVISION and not metadata.gated
-    expected = [file for file in metadata.siblings if any(fnmatch.fnmatch(file.rfilename, p) for p in MODEL_FILES)]
-    print(f"Downloading {len(expected)} files, {sum(f.size for f in expected):,} bytes", flush=True)
-    snapshot_download(MODEL_ID, revision=REVISION, local_dir=MODEL_ROOT, allow_patterns=list(MODEL_FILES),
-                      token=False, max_workers=8)
-    rows = []
-    for file in sorted(expected, key=lambda f: f.rfilename):
-        path = MODEL_ROOT / file.rfilename
-        assert path.stat().st_size == file.size, f"Wrong size: {file.rfilename}"
-        with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if file.lfs:
-            assert digest == file.lfs.sha256, f"Hash mismatch: {file.rfilename}"
-        rows.append({"path": file.rfilename, "bytes": file.size, "sha256": digest})
-    for index in MODEL_ROOT.glob("*/*.safetensors.index.json"):
-        shards = set(json.loads(index.read_text())["weight_map"].values())
-        assert shards and all((index.parent / shard).is_file() for shard in shards)
-    assert json.loads((MODEL_ROOT / "model_index.json").read_text())["_class_name"] == "QwenImagePipeline"
-    manifest = {"repo": MODEL_ID, "revision": REVISION, "bytes": sum(f["bytes"] for f in rows), "files": rows}
-    temp = manifest_path.with_suffix(".tmp")
-    temp.write_text(json.dumps(manifest, indent=2) + "\n")
-    temp.replace(manifest_path)
-    model_volume.commit()
+    manifest = download(MODEL_ROOT)
+    modal.Volume.from_name(MODEL_VOLUME).commit()
     return manifest
 
 
 RESULTS = Path("/results")
 REPO = HERE.parent
 REMOTE_REPO = Path("/repo")
-TV_WHEEL = "https://download-r2.pytorch.org/whl/cu130/torchvision-0.29.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl"
-QWEN_PACKAGES = (
-    "diffusers==0.43.0", "transformers==5.24.1", "accelerate==1.16.0", "peft==0.22.0",
-    "safetensors==0.8.0", "huggingface-hub==2.5.0", "ftfy==6.3.1", f"torchvision @ {TV_WHEEL}",
-)
-
 
 def source_inputs():
     files = list((REPO / "src/nunchux/attnbwd").rglob("*.py"))
@@ -88,7 +47,7 @@ def experiment_image(scratch, qwen, cuda_single=False):
 
     image = cuda_fa4_image()
     if qwen:
-        from one_image.cuda_runtime import TORCH_WHEEL
+        from one_image.cuda_runtime import QWEN_PACKAGES, TORCH_WHEEL
 
         image = image.uv_pip_install(f"torch @ {TORCH_WHEEL}", *QWEN_PACKAGES, extra_options="--only-binary=:all:")
     if cuda_single:
@@ -247,6 +206,7 @@ def main():
     elif args.action == "cache-model":
         image = (modal.Image.debian_slim(python_version="3.12")
                  .uv_pip_install("huggingface-hub==2.5.0", "hf-xet==1.8.0")
+                 .add_local_file(HERE / "qwen_image/snapshot.py", "/root/qwen_snapshot.py")
                  .add_local_file(HERE / "modal_proposal.py", "/root/modal_proposal.py"))
         app = modal.App("tinyml-qwen-model-cache")
         task = app.function(image=image, cpu=8, memory=32768, timeout=1800, startup_timeout=240,
@@ -258,7 +218,7 @@ def main():
             receipt = task.remote()
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         args.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
-        print(f"Verified {len(receipt['files'])} files, {receipt['bytes']:,} bytes, at {REVISION}")
+        print(f"Verified {len(receipt['files'])} files, {receipt['bytes']:,} bytes, at {receipt['revision']}")
 
 
 if __name__ == "__main__":
