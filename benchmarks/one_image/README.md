@@ -30,3 +30,17 @@ Choose fresh output directories for a repeat. Each run saves the initial and fin
 | [PiSA](b200-matched/measured-pisa/results.json) | 24.87 | 19.93 | 12.88 |
 
 Both measurements used the same B200, image, pixel split, initialization and 1,000-step schedule. The held-out comparison describes one image and one seed. The [poster](../../docs/poster/group22.pdf) also includes separate B300 backward-only measurements.
+
+## One-node scaling
+
+Use the same environment and PiSA build as above. Each optimizer step uses eight global microbatches of 512 pixel queries at every GPU count. Ranks divide those microbatches evenly. This gives scaling its own one-GPU baseline. The single-GPU poster experiment used one microbatch per step.
+
+```sh
+for workers in 1 2 4 8
+do
+    torchrun --standalone --nproc-per-node="$workers" benchmarks/one_image/scaling.py \
+        --backend pisa-single --output "/tmp/pisa-scaling-$workers.json"
+done
+```
+
+Repeat with `--backend fa4` and separate output paths. Compute speedup as one-rank wall time divided by the wall time at the chosen rank count for the same backend. B200 scaling results are pending.
