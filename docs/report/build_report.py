@@ -262,10 +262,22 @@ def kernel_checks(work: Path) -> None:
     metrics = [v for c in vc_check["cases"] for v in c["metrics"].values()]
     assert all(v["repeat_bitwise_identical"] and v["rrmse_pass"] for v in metrics)
     worst = 100 * max(v["against_fp64_surrogate"]["rrmse"] for v in metrics)
+    descriptions = {
+        "one-key-tile": "single key tile",
+        "three-partial-tiles": "three key tiles with a partial last tile",
+        "sharply-peaked": "sharply peaked scores",
+    }
+    shapes = [
+        descriptions[c["case"]] + " $(" + ",".join(map(str, c["B_NQ_NK_H_D"])) + ")$"
+        for c in vc_check["cases"]
+    ]
     emit(
         work,
         "vccheck",
-        f"The VC GPU preflight compared {len(metrics)} output or gradient tensors against the FP64 surrogate on {len(vc_check['cases'])} test shapes. The largest relative RMS error was {worst:.3f}\\%. All tested VC tensors repeated bitwise in that check.",
+        "The initial VC-only preflight used three shapes, given as $(B,N_Q,N_K,H,D)$: "
+        + ", ".join(shapes)
+        + f". Each shape generated four comparisons (output and three gradients), for {len(metrics)} in total. All {len(metrics)} repeated bitwise and the largest rRMSE against our FP64 rule was {worst:.3f}\\%. Our systematic numerical study below uses a separate set of inputs. "
+        + r"\href{https://github.com/Jurgis659/TinyML-project/blob/7dc8f90/docs/evidence/vc-training-preflight-b200.json}{Preflight records}.",
     )
     ablation = read(ROOT / "benchmarks/results/proposal-study/vc-ablation/metrics.json")
     rows = []
@@ -308,14 +320,19 @@ def kernel_checks(work: Path) -> None:
         table(["Backend", "Cases", r"Err. (\%)", r"Floor (\%)", "Min. cosine", "Equal"], rows),
     )
     assert all(m == "fa2" and t == "dq" for m, _, t in unequal)
+    count_baseline = sum(len(c["measurements"]) for c in controls["cases"])
     emit(
         work,
         "unequal",
-        "The default FA2 query gradient differed bitwise upon repeat at sequence lengths "
-        + ", ".join(str(s) for _, s, _ in unequal)
-        + ". Other tensors in this test repeated exactly."
-        if unequal
-        else "Every tensor in this test repeated exactly.",
+        f"In this independent baseline preflight, {count_baseline - len(unequal)}/{count_baseline} tensors repeated bitwise. "
+        + (
+            "The exceptions were dense FA2 query gradients at lengths "
+            + ", ".join(str(s) for _, s, _ in unequal)
+            + ". "
+            if unequal
+            else ""
+        )
+        + r"\href{https://github.com/Jurgis659/TinyML-project/blob/66b0e1d/benchmarks/results/proposal-baselines/b200-preflight.json}{Baseline preflight records}.",
     )
     rows = []
     for dtype in ("torch.bfloat16", "torch.float16"):
@@ -393,8 +410,25 @@ def numerical_table(records: list[dict[str, Any]]) -> list[str]:
                 f"{equal}/{len(cmps)}",
             ]
         )
+    systematic = [r for r in records if r["mode"] == "numerics" and r["method"] in CORE]
+    synthetic = [
+        v["two_automatic_runs_bitwise_equal"]
+        for r in systematic
+        if "case" in r["input_source"]
+        for v in r["comparisons"].values()
+    ]
+    captured_repeat = [
+        v["two_automatic_runs_bitwise_equal"]
+        for r in systematic
+        if "metadata" in r["input_source"]
+        for v in r["comparisons"].values()
+    ]
+    repeated = synthetic + captured_repeat
+    vc_components = [v for r in rows for v in r["comparisons"].values()]
+    max_vc = 100 * max(v["kernel_vs_surrogate_fp64"]["rrmse"] for v in vc_components)
     text = [
         r"\subname{VC kernel agreement}",
+        f"We next tested random and peaked 512- and 1,024-token inputs along with one 512-token Qwen activation sample. Each of those {len(rows)} VC configurations contributed four tensors. Across these {len(vc_components)} comparisons, the largest discrepancy against our FP64 rule was {max_vc:.3f}\\%. These measurements are independent of the three-shape VC preflight above.",
         table(["Case", "Tokens", "Output", "$dQ$", "$dK$", "$dV$"], data),
         r"\figcap{Relative RMS error in percent versus the FP64 implementation of the same surrogate.}",
         r"\subname{Rounding and approximation across methods}",
@@ -410,7 +444,9 @@ def numerical_table(records: list[dict[str, Any]]) -> list[str]:
             ],
             overview,
         ),
-        r"\figcap{Each error column is the maximum relative RMS error in percent across measured cases and tensors. Rule/floor is the largest componentwise ratio against a nonzero BF16 floor. Cosine is the minimum against dense FP64. Equal counts bitwise-identical repeats. Maxima in different columns can occur on different tensors.}",
+        r"\figcap{The rule-error and BF16-floor columns each give a maximum across tensors. To calculate Rule/floor we first divide each tensor's rule error by that same tensor's nonzero BF16 floor, then take the maximum ratio. Dividing the two displayed maxima can give a different answer. Cosine is the minimum against dense FP64.}",
+        f"Across all four proposal methods, the synthetic subset contributed {sum(synthetic)}/{len(synthetic)} bitwise-equal repeats and the captured subset contributed {sum(captured_repeat)}/{len(captured_repeat)}. Thus the combined count in the table's Equal column is {sum(repeated)}/{len(repeated)}. The earlier baseline-only preflight used its own set of 48 tensors. "
+        + r"\href{https://github.com/Jurgis659/TinyML-project/tree/4c4c35f/benchmarks/results/proposal-study/synthetic/raw}{Synthetic records} and \href{https://github.com/Jurgis659/TinyML-project/tree/296bad7/benchmarks/results/proposal-study/captured/raw}{captured records}.",
     ]
     captured = [
         r
@@ -603,12 +639,39 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
         sampled.append([LABEL[method], *[f"{s['psnr_db']:.2f}" for s in samples]])
     for name in expected[:2]:
         (work / name).write_bytes((folder / name).read_bytes())
+    by_step = {}
+    with (folder / "loss-per-step.csv").open() as stream:
+        for item in csv.DictReader(stream):
+            key = (item["method"], int(item["step"]))
+            assert key not in by_step
+            by_step[key] = item
+    assert len(by_step) == len(CORE) * cfg["requested_steps"]
+    raw_ratios = {}
+    for method in CORE:
+        ratios = []
+        for step in range(1, cfg["requested_steps"] + 1):
+            v, f = by_step[method, step], by_step["fa2", step]
+            assert (v["sigma"], v["noise_sha256"]) == (f["sigma"], f["noise_sha256"])
+            ratios.append(float(v["loss"]) / float(f["loss"]))
+        raw_ratios[
+            {
+                "fa2": "Dense FA2",
+                "sparse-fa4": "Sparse (FA4)",
+                "pisa-fa4": "PiSA (FA4)",
+                "vc": "VC-Attention",
+            }[method]
+        ] = statistics.median(ratios)
+    assert all(
+        abs(raw_ratios[r["method"]] - float(r["median_step_loss_ratio_to_matched_fa2"])) < 1e-12
+        for r in rows
+    )
     vals = [
         [
             r["method"],
             f"{float(r['mean_final_20_loss']):.5f}",
             f"{float(r['final_image_psnr_db']):.2f}",
             f"{float(r['training_seconds']) / 60:.1f}",
+            f"{raw_ratios[r['method']]:.3f}",
             r["steps_over_3x_matched_fa2"],
         ]
         for r in rows
@@ -617,9 +680,17 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
         r"\secname{Single-prompt Qwen-Image results}",
         f"We trained {cfg['trainable_parameters']:,} low-rank adapter parameters per arm for {cfg['requested_steps']:,} optimizer steps in the pretrained transformer. Its {cfg['text_tokens']} text tokens and {cfg['image_tokens']:,} image tokens form one joint sequence. The requested 25\\% sparse fraction retains two of nine key chunks. The four recorded trajectories share the same initial adapter hash, conditioning, target latents and sequence of noise/timesteps. We used rank {cfg['lora_rank']} adapters, AdamW at learning rate {cfg['learning_rate']:.4f} with zero weight decay and gradient clipping at {cfg['gradient_clip_norm']:.1f}. The sampled noise fraction was uniform on [0.02, 0.98]. Training used seed {cfg['seed']} and {cfg['sample_steps']}-step decoding used seed {cfg['fixed_sampling_seed']}.",
         table(
-            ["Method", "Final 20-step loss", "PSNR (dB)", "Train (min)", r"$>3\times$ FA2"], vals
+            [
+                "Method",
+                "Last 20 loss",
+                "PSNR (dB)",
+                "Train (min)",
+                "Median ratio",
+                r"$>3\times$ FA2",
+            ],
+            vals,
         ),
-        r"\figcap{The final column counts steps where the method's loss exceeded three times FA2's on the same noise and timestep. A loss excursion caused by a difficult common training draw can occur in several arms.}",
+        r"\figcap{Median ratio is $\mathrm{median}_{t=1}^{1000}(L_{m,t}/L_{\mathrm{FA2},t})$. The last column counts ratios above three. Both use identical noise and timesteps. The VC row gives 1.033. We recomputed it from the \href{https://github.com/Jurgis659/TinyML-project/blob/f71a3d9/benchmarks/results/proposal-study/qwen/summary/loss-per-step.csv}{per-step CSV} and checked it against the VC-Attention row, \texttt{median\_step\_loss\_ratio\_to\_matched\_fa2}, in the \href{https://github.com/Jurgis659/TinyML-project/blob/f71a3d9/benchmarks/results/proposal-study/qwen/summary/summary.csv}{summary CSV}.}",
         r"\includegraphics[width=\linewidth]{loss-curves.png}",
         r"\figcap{Identical scheduled noise across arms. Faint traces show individual steps and solid curves show the rolling mean.}",
         r"\subname{Fixed-seed Qwen-Image samples}",
@@ -630,6 +701,7 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
 
 
 def main() -> None:
+    os.environ.setdefault("SOURCE_DATE_EPOCH", "1796083200")  # Study date, stable figure metadata.
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--data",
@@ -692,15 +764,7 @@ def main() -> None:
             vc = timings["vc"]["timing"]["backward"]["median_us"] / 1000
             fa = timings["fa2"]["timing"]["backward"]["median_us"] / 1000
             report_abstract = f"On a sample of real Qwen-Image activations, VC's worst error across the output and three gradients was {rule:.2f}\\% against its own FP64 rule. Its output differed from dense FP64 attention by {error:.2f}\\%. On a B200 with two 128-dimensional heads and 8,192 tokens, VC backward took {vc:.2f} ms versus {fa:.2f} ms for dense FA2. These results establish a working backward prototype and a measurable time cost in this configuration."
-            equal_synthetic = [
-                v["two_automatic_runs_bitwise_equal"]
-                for r in records
-                if r["mode"] == "numerics" and r["method"] in CORE and "case" in r["input_source"]
-                for v in r["comparisons"].values()
-            ]
             interpretation = f"The high-precision and finite-difference tests support the stated straight-through training rule. On the captured layer sample, the VC kernel closely reproduced that rule while still changing the output of dense attention. Its 8,192-token backward took {vc / fa:.2f} times as long as dense FA2 with these two heads. The current implementation pays for grouping and restores block means using exact softmax mass. It operates on decoded BF16 MMA inputs. Shape, density, the amount of preprocessing, and hardware each affect an operator comparison."
-            if equal_synthetic:
-                interpretation += f" Across all measured synthetic proposal-method outputs and gradients, {sum(equal_synthetic)} of {len(equal_synthetic)} were bitwise identical in the recorded repeats."
         if args.qwen_summary:
             with (args.qwen_summary / "summary.csv").open() as stream:
                 qwen = {r["method"]: r for r in csv.DictReader(stream)}
