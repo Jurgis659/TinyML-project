@@ -17,7 +17,6 @@ APP_NAME = "tinyml-jurgis-b200-scaling"
 VOLUME_NAME = "tinyml-jurgis-b200-scaling-results"
 MAX_RUNTIME = 1800
 HERE = Path(__file__).resolve().parent
-TORCH_WHEEL = "https://download-r2.pytorch.org/whl/cu130/torch-2.14.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl"
 PISA_SHA256 = "95cd6c4c8ccaf8fa20a3e672a1f0dc2cc86021b079b35c742ca7dea8ac50b872"
 
 PISA_COMMIT = "613e89a0423065335070ddf2260136567f2556e3"
@@ -61,19 +60,9 @@ def prepare_pisa_archive(existing, scratch):
 
 
 def benchmark_image(pisa_archive):
-    image = (
-        modal.Image.from_registry("nvidia/cuda:13.2.0-devel-ubuntu24.04", add_python="3.12")
-        .run_commands(
-            "printf '%s\\n' 'nvidia-cutlass-dsl[cu13]==4.7.0' 'quack-kernels==0.6.4' > /tmp/fa4-overrides.txt"
-        )
-        .uv_pip_install(
-            f"torch @ {TORCH_WHEEL}",
-            "flash-attn-4[cu13]==4.0.0b25",
-            "quack-kernels==0.6.4",
-            "pillow==13.0.0",
-            extra_options="--only-binary=:all: --overrides /tmp/fa4-overrides.txt",
-        )
-    )
+    from cuda_runtime import cuda_fa4_image
+
+    image = cuda_fa4_image()
     if pisa_archive:
         image = (
             image.add_local_file(pisa_archive, "/tmp/pisa-613e89a.tar.gz", copy=True)
