@@ -89,6 +89,8 @@ The final experiment uses the pretrained Qwen-Image diffusion transformer [6] an
 \end{minipage}
 \end{center}
 \newpage\secname{B200 implementation checks}
+\subname{VC-Attention backward}
+\input{vccheck}
 \subname{Dense and sparse proposal baselines}
 We evaluated three baseline implementations on four noncausal synthetic inputs with sequence lengths 128, 269, 512 and 777. The last test increased the scale of queries and keys to sharpen the attention probabilities. For every output, query gradient, key gradient and value gradient we compared the actual CUDA implementation with its corresponding high-precision rule. A separate BF16 calculation of that rule characterizes rounding on the same inputs.
 \input{baselinechecks}

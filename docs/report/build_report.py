@@ -76,7 +76,12 @@ def pilot(work):
     fig.savefig(work/"pilot.pdf")
     plt.close(fig)
     rows = []
-    for path in sorted((ONE_IMAGE / "scaling-runs").glob("*/measurements.json")):
+    scale_files=sorted((ONE_IMAGE / "scaling-runs").glob("*/measurements.json"))
+    matched_eight=[p for p in scale_files if {r["gpu_count"] for r in read(p)["rows"]} == {1,2,4,8}]
+    if matched_eight:
+        assert len(matched_eight)==1
+        scale_files=matched_eight
+    for path in scale_files:
         packet = read(path)
         assert packet["hardware"] == "NVIDIA B200" and packet["single_host"]
         for row in packet["rows"]:
@@ -115,6 +120,12 @@ def load_sweeps(folders):
 
 
 def kernel_checks(work):
+    vc_check=read(ROOT/"docs/evidence/vc-training-preflight-b200.json")
+    assert vc_check["pass"] and "B200" in vc_check["gpu"]
+    metrics=[v for c in vc_check["cases"] for v in c["metrics"].values()]
+    assert all(v["repeat_bitwise_identical"] and v["rrmse_pass"] for v in metrics)
+    worst=100*max(v["against_fp64_surrogate"]["rrmse"] for v in metrics)
+    emit(work,"vccheck",f"The VC GPU preflight compared {len(metrics)} output or gradient tensors against the FP64 surrogate on {len(vc_check['cases'])} test shapes. The largest relative RMS error was {worst:.3f}\\%. All tested VC tensors repeated bitwise in that check.")
     controls=read(ROOT/"benchmarks/results/proposal-baselines/b200-preflight.json")
     sage=read(ROOT/"benchmarks/results/sagebwd/b200-oracle-check.json")
     assert "B200" in controls["gpu"] and "B200" in sage["device"]
@@ -169,19 +180,38 @@ def numerical_table(records):
         dense = max(c["kernel_vs_dense_fp64"]["rrmse"] for c in cmps)
         cosine = min(c["kernel_vs_dense_fp64"]["cosine"] for c in cmps)
         equal = sum(c["two_automatic_runs_bitwise_equal"] for c in cmps)
-        overview.append([LABEL[method],f"{impl*100:.3f}",f"{bf*100:.3f}",f"{dense*100:.3f}",
+        ratios=[c["rrmse_over_bf16_floor"] for c in cmps if c["rrmse_over_bf16_floor"] is not None]
+        overview.append([LABEL[method],f"{impl*100:.3f}",f"{bf*100:.3f}",f"{max(ratios):.2f}",f"{dense*100:.3f}",
                          f"{cosine:.4f}",f"{equal}/{len(cmps)}"])
-    return [r"\subname{VC kernel agreement}", table(["Case","Tokens","Output","$dQ$","$dK$","$dV$"],data),
+    text=[r"\subname{VC kernel agreement}", table(["Case","Tokens","Output","$dQ$","$dK$","$dV$"],data),
             r"\figcap{Relative RMS error in percent versus the FP64 implementation of the same surrogate.}",
             r"\subname{Rounding and approximation across methods}",
-            table(["Method",r"Rule err.\%",r"BF16 floor\%",r"Dense err.\%","Cosine","Equal"],overview),
-            r"\figcap{Each error column is the maximum relative RMS error in percent across the measured cases and four tensors. Cosine is the minimum against dense FP64. Equal counts bitwise-identical repeated tensors. Maxima in different columns can occur on different tensors.}"]
+            table(["Method",r"Rule err.\%",r"Floor\%",r"Rule/floor",r"Dense err.\%","Cosine","Equal"],overview),
+            r"\figcap{Each error column is the maximum relative RMS error in percent across measured cases and tensors. Rule/floor is the largest componentwise ratio against a nonzero BF16 floor. Cosine is the minimum against dense FP64. Equal counts bitwise-identical repeats. Maxima in different columns can occur on different tensors.}"]
+    captured=[r for r in records if r["mode"]=="numerics" and "metadata" in r["input_source"] and r["method"] in CORE]
+    if captured:
+        meta=captured[0]["input_source"]["metadata"]
+        assert len({r["input_source"]["fixture_sha256"] for r in captured})==1
+        caprows=[]
+        for r in sorted(captured,key=lambda r:(CORE.index(r["method"]),r["keep_fraction"])):
+            cs=r["comparisons"]
+            caprows.append([LABEL[r["method"]],f"{100*r['keep_fraction']:.0f}",
+                            f"{100*cs['out']['kernel_vs_dense_fp64']['rrmse']:.2f}",
+                            f"{cs['dq']['kernel_vs_dense_fp64']['cosine']:.5f}",
+                            f"{100*max(z['kernel_vs_surrogate_fp64']['rrmse'] for z in cs.values()):.3f}"])
+        text.extend([r"\subname{An activation sample from Qwen-Image}",
+                     f"We sampled {captured[0]['shape_bshd'][1]} of {meta['unmasked_tokens']:,} valid joint tokens from block {meta['layer']} before the first parameter update in the Sparse (FA4) arm. The attention vectors are real post-normalization, post-rotary activations. Two heads of width 128 and one shared synthetic upstream gradient isolate a single vector--Jacobian product.",
+                     table(["Method",r"Keep (\%)",r"Out/dense err. (\%)","$dQ$ cosine",r"Max rule err. (\%)"],caprows),
+                     r"\figcap{All arms use the same captured tensors. Sparse fractions are requested fractions. The rule-error maximum covers output, $dQ$, $dK$ and $dV$.}"])
+    return text
 
 
 def timing_plot(work, records):
-    rows = [r for r in records if r["mode"]=="timing" and r["method"] in CORE and r["keep_fraction"] in (1,.25)]
-    if not rows:
+    all_rows = [r for r in records if r["mode"]=="timing"]
+    if not all_rows:
         return []
+    rows = [r for r in all_rows if r["method"] in CORE and r["keep_fraction"] in (1,.25)]
+    assert all(len(s["wall_us"])==r["repetitions"] and abs(statistics.median(s["wall_us"])-s["median_us"]) < 1e-6 for r in all_rows for s in r["timing"].values())
     fig, axes = plt.subplots(1,2,figsize=(7.1,2.8),layout="constrained")
     for m in CORE:
         measured = sorted((r for r in rows if r["method"]==m),key=lambda r:r["shape_bshd"][1])
@@ -199,17 +229,23 @@ def timing_plot(work, records):
     axes[0].legend(fontsize=7.5,frameon=False)
     fig.savefig(work/"timing.pdf")
     plt.close(fig)
-    base_rows = [r for r in rows if r["shape_bshd"][1]==max(e["shape_bshd"][1] for e in rows)]
+    base_rows = [r for r in all_rows if r["shape_bshd"][1]==max(e["shape_bshd"][1] for e in all_rows)]
     metrics = []
-    for r in sorted(base_rows,key=lambda x:CORE.index(x["method"])):
+    ordering=(*CORE,"dense-fa4","pisa-single","sagebwd-study")
+    for r in sorted(base_rows,key=lambda x:(ordering.index(x["method"]),x["keep_fraction"])):
         phases=r["timing"]
-        metrics.append([LABEL[r["method"]],r["shape_bshd"][1],
+        metrics.append([LABEL[r["method"]],f"{r['keep_fraction']*100:.0f}",
                         *[f"{phases[p]['median_us']/1000:.3f}" for p in ("forward","backward","combined")],
                         f"{phases['combined']['pytorch_peak_allocated_bytes']/2**20:.1f}"])
-    return [r"\newpage\secname{Kernel time and memory}",r"\includegraphics[width=\linewidth]{timing.pdf}",
+    seq=base_rows[0]["shape_bshd"][1]
+    heads=base_rows[0]["shape_bshd"][2]
+    samples=sum(len(s["wall_us"]) for r in all_rows for s in r["timing"].values())
+    return [r"\newpage\secname{Kernel time and memory}",
+            f"The B200 sweep covered {len(all_rows)} method, sequence-length and density combinations, with {samples:,} synchronized samples over three timing phases. Inputs had batch size one, {heads} heads and width 128. Dense methods used all keys.",
+            r"\includegraphics[width=\linewidth]{timing.pdf}",
             r"\figcap{B200 latency on a log scale. Sparse arms use a 25\% keep fraction where measured. Combined calls include grouping and preprocessing.}",
-            table(["Method","Tokens","Fwd (ms)","Bwd (ms)","Both (ms)","Peak (MiB)"],metrics),
-            r"\figcap{Largest plotted sequence length. Peak is total PyTorch allocator memory during the combined call.}"]
+            table(["Method",r"Keep (\%)","Fwd (ms)","Bwd (ms)","Both (ms)","Peak (MiB)"],metrics),
+            rf"\figcap{{Matched {seq:,}-token B200 measurements. Peak is total PyTorch allocator memory during the combined call and can include previously live tensors. CUDA PiSA includes a reference forward plus a CUDA backward. SageBwd is our independent reconstruction.}}"]
 
 
 def toy_table(work, records):
@@ -280,13 +316,30 @@ def main():
         pilot(work)
         kernel_checks(work)
         emit(work,"stage",r"\newcommand{\reportstage}{WORKING VERSION}")
-        emit(work,"abstractresults","The secondary study measures single-pass PiSA against dense FA4 on one B200. The proposal's primary endpoint is four-way Qwen-Image memorization.")
+        report_abstract = "The proposal's final task is four-way Qwen-Image memorization."
+        interpretation = "The high-precision implementation and directional tests establish the local surrogate's behavior on the tested inputs. The coordinate pilot establishes that PiSA and FA4 can train a small regressor."
+        timings = {r["method"]:r for r in records if r["mode"]=="timing" and r["shape_bshd"][1]==8192 and r["method"] in ("fa2","vc")}
+        cap = [r for r in records if r["mode"]=="numerics" and r["method"]=="vc" and "metadata" in r["input_source"]]
+        if cap and len(timings)==2:
+            c=cap[0]["comparisons"]
+            error=100*c["out"]["kernel_vs_dense_fp64"]["rrmse"]
+            rule=100*max(z["kernel_vs_surrogate_fp64"]["rrmse"] for z in c.values())
+            vc=timings["vc"]["timing"]["backward"]["median_us"]/1000
+            fa=timings["fa2"]["timing"]["backward"]["median_us"]/1000
+            report_abstract = (f"On a sample of real Qwen-Image activations, VC's worst error across the output and three gradients was {rule:.2f}\\% against its own FP64 rule. Its output differed from dense FP64 attention by {error:.2f}\\%. On a B200 with two 128-dimensional heads and 8,192 tokens, VC backward took {vc:.2f} ms versus {fa:.2f} ms for dense FA2. These results establish a working backward prototype and a measurable time cost in this configuration.")
+            equal_synthetic = [v["two_automatic_runs_bitwise_equal"] for r in records if r["mode"]=="numerics" and r["method"] in CORE and "case" in r["input_source"] for v in r["comparisons"].values()]
+            interpretation = (f"The high-precision and finite-difference tests support the stated straight-through training rule. On the captured layer sample, the VC kernel closely reproduced that rule while still changing the output of dense attention. Its 8,192-token backward took {vc/fa:.2f} times as long as dense FA2 with these two heads. The current implementation pays for grouping and restores block means using exact softmax mass. It operates on decoded BF16 MMA inputs. Shape, density, the amount of preprocessing, and hardware each affect an operator comparison.")
+            if equal_synthetic:
+                interpretation += f" Across all measured synthetic proposal-method outputs and gradients, {sum(equal_synthetic)} of {len(equal_synthetic)} were bitwise identical in the recorded repeats."
+        emit(work,"abstractresults",report_abstract)
         parts=numerical_table(records)
         if parts: parts=[r"\newpage\secname{Numerical results}",*parts]
         parts+=timing_plot(work,records)+toy_table(work,records)
         if args.qwen_summary: parts+=qwen_panels(work,args.qwen_summary)
         emit(work,"studyresults","\n".join(parts))
-        emit(work,"conclusion","The high-precision implementation and directional tests establish the local surrogate's behavior on the tested inputs. The coordinate pilot establishes that PiSA and FA4 can train a small regressor. The final interpretation requires the measured proposal sweep and a visual review of the four matched Qwen-Image runs.")
+        if not args.qwen_summary:
+            interpretation += " A conclusion about the final memorization task awaits the four matched Qwen-Image loss records and decoded outputs."
+        emit(work,"conclusion",interpretation)
         subprocess.run(["pdflatex","-halt-on-error","-interaction=batchmode","report.tex"],cwd=work,check=True)
         dest.write_bytes((work/"report.pdf").read_bytes())
 
