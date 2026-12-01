@@ -146,7 +146,7 @@ def main():
 def run_remote(args, run_id, remote_module, archive):
     app = modal.App(APP_NAME)
     fn = app.function(
-        image=benchmark_image(archive), gpu=f"B200:{args.allocated}", cpu=16, memory=65536,
+        image=benchmark_image(archive), gpu=f"B200:{args.allocated}", cpu=(16, 16), memory=(65536, 65536),
         volumes={"/evidence": modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)},
         timeout=args.timeout_seconds, startup_timeout=600, max_containers=1, scaledown_window=30,
         include_source=False,

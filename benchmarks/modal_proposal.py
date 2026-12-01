@@ -164,7 +164,8 @@ def gpu_task(args):
         if qwen:
             volumes["/models"] = modal.Volume.from_name(MODEL_VOLUME).with_mount_options(read_only=True)
         app = modal.App("tinyml-proposal-experiments")
-        fn = app.function(image=image, gpu="B200", cpu=16, memory=131072 if qwen else 32768,
+        ram_mb = 131072 if qwen else 32768
+        fn = app.function(image=image, gpu="B200", cpu=(16, 16), memory=(ram_mb, ram_mb),
                           volumes=volumes, timeout=args.timeout_seconds, startup_timeout=300, max_containers=1,
                           scaledown_window=5, retries=0, include_source=False)(remote.run_experiment)
         print(f"Evidence: {RESULT_VOLUME}/{args.run_id}", flush=True)
@@ -209,7 +210,7 @@ def main():
                  .add_local_file(HERE / "qwen_image/snapshot.py", "/root/qwen_snapshot.py")
                  .add_local_file(HERE / "modal_proposal.py", "/root/modal_proposal.py"))
         app = modal.App("tinyml-qwen-model-cache")
-        task = app.function(image=image, cpu=8, memory=32768, timeout=1800, startup_timeout=240,
+        task = app.function(image=image, cpu=(8, 8), memory=(32768, 32768), timeout=1800, startup_timeout=240,
                             scaledown_window=5, max_containers=1, retries=0, include_source=False,
                             volumes={"/models": modal.Volume.from_name(MODEL_VOLUME, create_if_missing=True)})(
             remote.cache_model
