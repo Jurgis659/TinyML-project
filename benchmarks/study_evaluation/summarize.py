@@ -39,6 +39,8 @@ def label(r):
 
 
 def numeric_table(records):
+    captured = {r["input_source"]["fixture_sha256"] for r in records if "fixture_sha256" in r["input_source"]}
+    assert len(captured) <= 1, "Compare all kernels on the same pretrained input fixture"
     table = []
     unique = set()
     for r in records:
