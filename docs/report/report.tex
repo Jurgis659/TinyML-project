@@ -23,21 +23,34 @@ Massachusetts Institute of Technology, 6.5940, Fall 2026\\ Group 22 \quad \repor
 \begin{document}
 \maketitle
 \begin{abstract}
-VC-Attention [1] groups similar values and casts softmax probabilities to FP8 during inference. We asked whether a model could still learn through those operations. We kept the groups fixed during backward and chose straight-through derivatives for the two quantizers. We checked those choices against an FP64 adjoint and directional finite differences before trying the operator in a pretrained image model. \input{abstractresults}
+Can we train through VC-Attention's low-bit forward pass [1] and still recover the details in a photograph? We tested this on a single Grace Hopper portrait with a pretrained diffusion transformer. We differentiated the mean and residual paths separately, held token assignments fixed, and used straight-through gradients for the two rounding operations. \input{abstractresults}
 \end{abstract}
-\secname{Introduction}
+\secname{One portrait, four ways to compute attention}
 
-\subname{Contribution and controls}
-The difficult part of differentiating VC was bookkeeping. Each value enters twice, first through the mean of its block and then through its own residual. The two paths use different probability weights. We derive the missing mean correction to $dV$, implement it on a B200 and test what happens when all 60 joint-attention blocks in Qwen-Image train through that rule.
-We used four operators throughout the final experiment. Dense FlashAttention-2 [2] keeps the full BF16 attention matrix mathematically intact. Sparse (FA4) computes attention over the retained key chunks using FlashAttention-4 [3]. PiSA (FA4) [4] adds an approximate contribution from the omitted chunks. Our VC prototype keeps the dense query-key product and changes how values and probability weights enter its output. All four see the same initialization, inputs and optimization schedule. The requested sparse keep rate is 25\%. A gate choosing among nine 128-key chunks rounds that request to two chunks, about 22\%. The last chunk can also be shorter, so the token fraction depends on which chunks the gate selects.
+\subname{What would count as success?}
+The pilot experiments left two questions open. Could the optimizer learn anything useful from a gradient through quantization? And would a faster operator actually finish training sooner? The first is hard to judge from a kernel test alone. We gave a pretrained text-to-image model one prompt and one target, ran exactly 1,000 optimizer steps, and looked at the final decode. The glasses, cap emblem and rows of ribbons give us details to check against the original photograph. We also kept the full loss traces so a single good-looking sample would not settle the question.
+We changed one operation in Qwen-Image [6]. Dense FA2 [2] is the BF16 control: it attends to all the keys. Sparse (FA4) [3] keeps only the chunks its gate selects. PiSA (FA4) [4] computes those retained chunks exactly and estimates what the discarded chunks would have contributed. VC, our prototype, keeps the dense query--key scores and changes the value and softmax-probability paths. For the sparse pair we requested 25\% of the key chunks. With 1,056 joint tokens that means two of nine 128-key chunks (about 22\%). Selecting the short last chunk changes the actual number of tokens retained.
 
-\subname{Where the approximation enters}
+\subname{Qwen-Image single-prompt overfit}
+For the final test we gave pretrained Qwen-Image [6] a single 512-square crop of Grace Hopper and one fixed prompt. We froze the pretrained weights and trained low-rank adapters on the image-attention projections. An assertion counted a call to the selected backend in each of the 60 joint-attention blocks on every forward pass. The four runs shared the same initial adapters, random noise, timesteps, optimizer settings and decoding seed. We timed forward, backward and the optimizer step, including first-step capture or compilation, and excluded checkpoint sampling and file writes between steps. The jobs ran on separate B200 hosts, so wall times can also reflect host variation. At saved checkpoints we decoded the same prompt. With pixel values in $[0,1]$, target $\mathrm{PSNR}=-10\log_{10}(\mathrm{MSE})$ dB. These images let us assess memorization of this portrait.
+
+\vspace{.2em}
+\begin{center}
+\begin{minipage}{.21\linewidth}\includegraphics[width=\linewidth]{qwen-target.png}\end{minipage}\hfill
+\begin{minipage}{.74\linewidth}\textbf{The target and prompt.}\\
+\emph{An official color portrait of Grace Hopper in a dark U.S. Navy uniform, facing the camera in front of the American flag.}\\[.3em]
+\figcap{The 512$\times$512 RGB target is a center crop of the original photograph. Its text and pixels are fixed in the repository for all four arms.}
+\end{minipage}
+\end{center}
+\input{qwenresults}
+
+\secname{What VC changes in one attention row}
 Take a query with scores $s_i=q^\top k_i/\sqrt d$ and weights $a_i=\exp(s_i)/\sum_k\exp(s_k)$. VC moves each key together with its value, placing similar values next to each other. Within tile $j$ we can write a value as $\mu_j+r_i$, where $\mu_j$ is the mean in each channel. This identity costs no accuracy by itself. Its payoff is in rounding. A large offset common to one tile travels through the exact mass term. The smaller residual $r_i$ travels through the low-precision product. A backward pass has to account for both.
 
 \begin{center}\includegraphics[width=.88\linewidth]{value-tiles.pdf}\end{center}
-\figcap{Figure 1. An illustrative value channel after grouping. Tile means (horizontal bars) carry large offsets. The residual amplitudes shrink after subtracting each tile's mean. In the full operator the same permutation moves keys and values together.}
-\secname{A surrogate gradient for VC}
-We group values separately in each head with deterministic Lloyd updates and stably sort K and V by group. We then cut the reordered sequence into 128-key tiles. After subtracting each tile's channel mean, we assign one E4M3 scale per value channel across all keys. For the last tile we divide by the number of keys actually present. We retain BF16 Q/K inputs with FP32 score accumulation. The prototype reproduces V-Smooth and ExpCast [1, Eqs.\ 6--7] with decoded low-precision operands and BF16 tensor-core products. Native FP8 matrix-multiply throughput, low-bit Q/K and fused rotary preprocessing fall outside the timings here.
+\figcap{One illustrative value channel. In the first tile the values 7, 8, 10 and 9 share a mean of 8.5. Their centered values are $-1.5,-0.5,1.5,0.5$. The mean stores the common offset that would otherwise use much of the FP8 range.}
+\subname{Working out the two value paths}
+A value appears twice in our implementation: once in a block mean and once in its residual. Before doing any low-precision arithmetic, we cluster the values separately in each head by deterministic Lloyd updates. We apply a stable permutation to both K and V and cut the resulting sequence into 128-key tiles. The mean of the last tile uses the number of keys actually present. We subtract these means and find one E4M3 scale per value channel across the sequence. The score path still takes BF16 Q and K and accumulates in FP32. V-Smooth and ExpCast follow Eqs.\ 6--7 of Li et al.\ [1]. Our prototype decodes their low-bit representations for a BF16 tensor-core product. Native FP8 MMA, fused rotary preprocessing and low-bit Q/K are possible extensions.
 \subname{Forward}
 Let $m_j$ be the maximum score seen through tile $j$ and $L$ the final log-sum-exp of the row. For a score $s_i$ in that tile, ExpCast constructs a byte
 \[
@@ -59,36 +72,27 @@ Multiplying the score adjoints by the original scaled query-key operands gives t
 \[
  dV=B^\top G+\operatorname{blockmean}_{\rm keys}\big((A-B)^\top G\big).
 \]
-This last term spreads the difference between exact and encoded weights back over the keys that supplied the mean. We scatter the resulting $dK$ and $dV$ into their original token order. Our Triton programs save the running maxima and give each program its own gradient rows, so these writes require no atomic updates. The first $dK/dV$ kernel requested 672 tensor-memory columns on hardware with 512 available and failed to compile. We reduced its execution tile to 32 while keeping the mathematical grouping at 128 keys. We then reran the three-shape GPU check before moving to the captured Qwen activations.
-\subname{Independent checks}
-A finite difference of the literal FP8 cast can stay flat until the next byte boundary. To check the gradient we actually chose, we froze the quantization offsets and perturbed the corresponding continuous surrogate in directions of $Q$, $K$ and $V$. We compared the result with an independently derived dense FP64 adjoint. Tests also cover invalid permutations, short final tiles, sharply peaked rows and the byte encoder's edge cases.
+The second term is easy to miss. If one value changes, it changes the mean shared by every value in its block. The correction distributes the difference between the two weights over all the keys that supplied that mean. We scatter $dK$ and $dV$ into their original order at the end.
+\subname{Getting the backward kernel to run}
+We saved each row's running maxima so the backward pass could reconstruct the encoded weights that the forward pass had actually used. Each Triton program owns its gradient rows, which avoids atomic writes. That layout initially failed on the B200. The $dK/dV$ kernel asked for 672 tensor-memory columns, and the hardware limit was 512. We changed the execution tile to 32. The operation we were checking still grouped keys into blocks of 128. A tiling change can fix a resource problem and silently change the answer, so we reran the three shape checks before testing on a real Qwen layer.
+\subname{How we checked the derivative}
+Nudging a value slightly often leaves an FP8 byte unchanged. A finite difference taken directly through that cast would report zero on such a plateau. For our test we instead froze the local rounding offsets and checked the continuous rule that we selected for training. We perturbed each of $Q$, $K$ and $V$ along a unit-norm direction by $+10^{-5}$ and $-10^{-5}$. The two-sided difference, contracted with the same upstream gradient, had to agree with the analytic directional derivative within absolute tolerance $10^{-8}$ and relative tolerance $3\times10^{-6}$. We also compared all entries with an independently derived dense FP64 adjoint (absolute tolerance $6\times10^{-13}$ and relative tolerance $10^{-11}$). Both random and sharply peaked cases passed. Separate tests cover invalid permutations, short final tiles and the byte encoder's edge cases. \href{https://github.com/Jurgis659/TinyML-project/blob/d1bbcf2/tests/attnbwd/test_vc_reference.py}{Finite-difference tests}.
 
 
-\secname{Evaluation design}
+\secname{From a local derivative to a model experiment}
 \subname{Numerical fidelity and runtime}
-On identical BF16 inputs, we compare the output, $dQ$, $dK$ and $dV$ against each method's own high-precision rule. For a candidate tensor $X$ and reference $R$, relative RMS error is $\|X-R\|_2/\|R\|_2$. Cosine similarity is $\langle X,R\rangle/(\|X\|_2\|R\|_2)$. Running a plain BF16 implementation of the same rule gives a rounding-error floor. Comparison against dense FP64 attention measures a different effect, the combined approximation and implementation error. Repeated runs use identical inputs, seeds and upstream gradients. We test synthetic ordinary inputs, sharply peaked attention, and the separately defined fixture of valid rotary-positioned activations from a pretrained Qwen-Image block [6].
+We asked two different numerical questions about every output and input gradient. First, did the GPU implement the rule we wrote? We compared it to the same method evaluated in FP64. Then we asked what the approximation changed by comparing it with ordinary dense FP64 attention. Both checks used the same BF16 inputs and upstream gradient. Relative RMS error is $\|X-R\|_2/\|R\|_2$ for candidate $X$ and reference $R$. Cosine similarity is $\langle X,R\rangle/(\|X\|_2\|R\|_2)$. A plain BF16 evaluation of the same rule gives the corresponding error floor. We repeated calls with the same seeds to see which tensors were bitwise stable. The inputs include ordinary random draws, deliberately peaked scores, and rotary-positioned activations captured from a pretrained Qwen-Image block.
 
 We timed forward, backward, and a fresh forward plus backward in a single B200 process. A normal forward includes sorting, gating or packing where the method needs it. For backward alone we reused one saved forward graph. We synchronized around each wall-clock measurement and report the median after warmup. The memory figures come from the PyTorch CUDA allocator. Our Qwen training timer below also includes the optimizer, which is why its units describe a different workload.
 
 \subname{Learning curves}
-For four one-dimensional functions, a Fourier-feature regressor draws fresh inputs at each optimizer step and evaluates predictions on held-out points. It shares the initial parameter values and sampling schedule across methods. We report held-out mean squared error, $R^2=1-\sum_i(\hat y_i-y_i)^2/\sum_i(y_i-\bar y)^2$, and full-step latency on the same GPU. FP32 provides a nonquantized control. An additional comparator reconstructs the published SageBwd algorithm [5] independently. Its low-bit dot products and high-precision $dP$ path must be distinguished from the authors' private training implementation.
+Before interpreting a result on a 20-billion-parameter model, we tried four scalar functions with a small Fourier-feature regressor. Each optimizer step draws new input locations. We score the resulting curve at held-out locations, using mean squared error and $R^2=1-\sum_i(\hat y_i-y_i)^2/\sum_i(y_i-\bar y)^2$. Every method starts from the same weights and sees the same draws. We keep an FP32 control and time the complete training step on the same B200. The team's additional SageBwd comparison uses our independent reconstruction of the published algorithm [5], whose $dP$ path retains higher precision among the otherwise quantized matrix products.
 
-\subname{Qwen-Image single-prompt overfit}
-For the final test we gave pretrained Qwen-Image [6] a single 512-square crop of Grace Hopper and one fixed prompt. We froze the pretrained weights and trained low-rank adapters on the image-attention projections. An assertion counted a call to the selected backend in each of the 60 joint-attention blocks on every forward pass. The four runs shared the same initial adapters, random noise, timesteps, optimizer settings and decoding seed. We timed forward, backward and the optimizer step, including first-step capture or compilation, and excluded checkpoint sampling and file writes between steps. The jobs ran on separate B200 hosts, so wall times can also reflect host variation. At saved checkpoints we decoded the same prompt. With pixel values in $[0,1]$, target $\mathrm{PSNR}=-10\log_{10}(\mathrm{MSE})$ dB. These images let us assess memorization of this portrait.
-
-\vspace{.2em}
-\begin{center}
-\begin{minipage}{.21\linewidth}\includegraphics[width=\linewidth]{qwen-target.png}\end{minipage}\hfill
-\begin{minipage}{.74\linewidth}\textbf{The target and prompt.}\\
-\emph{An official color portrait of Grace Hopper in a dark U.S. Navy uniform, facing the camera in front of the American flag.}\\[.3em]
-\figcap{The 512$\times$512 RGB target is a center crop of the original photograph. Its text and pixels are fixed in the repository for all four arms.}
-\end{minipage}
-\end{center}
-\secname{B200 implementation checks}
+\secname{The three-shape check and the proposal baselines}
 \subname{VC-Attention backward}
 \input{vccheck}
 \subname{Separating the approximation terms}
-We switched on each numerical component separately in the FP64 reference, using BF16 inputs promoted to FP64. V-Smooth alone quantizes grouped value residuals and retains exact probability weights. ExpCast alone quantizes the numerator weights on the original ungrouped values. In the combined prototype, ExpCast multiplies the residual path and exact mass weights the restored means.
+We could turn ExpCast off without undoing the grouping. That let us isolate value rounding by using the grouped E4M3 residuals with exact probability weights. For a second control we left values ungrouped and applied ExpCast to the weights. Finally we combined the two, applying ExpCast only on the residual path and restoring the mean with exact mass. All three computations used the same BF16 inputs promoted to FP64. The peaked case is useful here: its probability mass is already concentrated on very few keys.
 \input{ablation}
 \figcap{Output relative RMS error in percent against the dense FP64 control, whose error is zero by construction. On the sharply peaked example the two-component error closely follows the V-Smooth term. The captured Qwen sample shows measurable error from both components.}
 \subname{Dense and sparse proposal baselines}
@@ -99,11 +103,11 @@ We evaluated three baseline implementations on four noncausal synthetic inputs w
 \input{studyresults}
 
 
-\secname{Interpretation and reproducibility}
+\secname{What the measurements support}
 \input{conclusion}
 One result that initially looked promising came from the earlier PiSA pilot. Its CUDA backward beat dense FA4 at 8,192 tokens on the B300. That comparison involved a different algorithm, a different GPU and eight heads. Our VC result on the B200 used two heads and included its own grouping and mean-restoration work. Carrying the pilot speedup over to VC or to the 1,000-step Qwen run would reverse the conclusion. The appendix preserves the pilot's original units and configuration.
 
-The repository includes the high-precision reference, finite-difference tests, backend adapters, benchmark commands, frozen prompt and target, and the run output schemas. The scaling comparison uses its own one-GPU fixed-work baseline. Independent implementations are labeled where the upstream training kernel was unavailable. The source portrait is the U.S. Navy photograph by James S. Davis, distributed in Matplotlib's sample dataset. \href{https://commons.wikimedia.org/wiki/File:Grace_hopper.jpg}{Image source}.
+The original RGB target is a U.S. Navy photograph by James S. Davis, distributed with Matplotlib. We kept its crop, prompt and hash alongside the code. The private repository also holds the high-precision rule, finite-difference checks, CUDA adapters and measurements. The fully sharded runs use a different one-GPU reference with the same global work at every rank count. \href{https://commons.wikimedia.org/wiki/File:Grace_hopper.jpg}{Image source}.
 
 \secname{Contributions and materials}
 \input{contributions}

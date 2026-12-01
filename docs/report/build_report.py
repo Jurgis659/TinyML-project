@@ -677,7 +677,7 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
         for r in rows
     ]
     return [
-        r"\secname{Single-prompt Qwen-Image results}",
+        r"\secname{What happened over 1,000 updates}",
         f"We trained {cfg['trainable_parameters']:,} low-rank adapter parameters per arm for {cfg['requested_steps']:,} optimizer steps in the pretrained transformer. Its {cfg['text_tokens']} text tokens and {cfg['image_tokens']:,} image tokens form one joint sequence. The requested 25\\% sparse fraction retains two of nine key chunks. The four recorded trajectories share the same initial adapter hash, conditioning, target latents and sequence of noise/timesteps. We used rank {cfg['lora_rank']} adapters, AdamW at learning rate {cfg['learning_rate']:.4f} with zero weight decay and gradient clipping at {cfg['gradient_clip_norm']:.1f}. The sampled noise fraction was uniform on [0.02, 0.98]. Training used seed {cfg['seed']} and {cfg['sample_steps']}-step decoding used seed {cfg['fixed_sampling_seed']}.",
         table(
             [
@@ -691,6 +691,8 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
             vals,
         ),
         r"\figcap{Median ratio is $\mathrm{median}_{t=1}^{1000}(L_{m,t}/L_{\mathrm{FA2},t})$. The last column counts ratios above three. Both use identical noise and timesteps. The VC row gives 1.033. We recomputed it from the \href{https://github.com/Jurgis659/TinyML-project/blob/f71a3d9/benchmarks/results/proposal-study/qwen/summary/loss-per-step.csv}{per-step CSV} and checked it against the VC-Attention row, \texttt{median\_step\_loss\_ratio\_to\_matched\_fa2}, in the \href{https://github.com/Jurgis659/TinyML-project/blob/f71a3d9/benchmarks/results/proposal-study/qwen/summary/summary.csv}{summary CSV}.}",
+        r"\subname{Looking at the same difficult timestep}",
+        f"At step 759 the noise fraction was {float(by_step['fa2', 759]['sigma']):.3f}. FA2's loss jumped to {float(by_step['fa2', 759]['loss']):.3f} and VC's to {float(by_step['vc', 759]['loss']):.3f}. Both points look alarming in isolation. FA2 was more than 20 times its own preceding 20-step median, while VC was about 18 times its median. Yet VC and FA2 differed by less than one percent on the identical draw. This is why we retained the noise hash for each step and compared paired losses as well as the images.",
         r"\includegraphics[width=\linewidth]{loss-curves.png}",
         r"\figcap{Identical scheduled noise across arms. Faint traces show individual steps and solid curves show the rolling mean.}",
         r"\subname{Fixed-seed Qwen-Image samples}",
@@ -763,25 +765,32 @@ def main() -> None:
             rule = 100 * max(z["kernel_vs_surrogate_fp64"]["rrmse"] for z in c.values())
             vc = timings["vc"]["timing"]["backward"]["median_us"] / 1000
             fa = timings["fa2"]["timing"]["backward"]["median_us"] / 1000
-            report_abstract = f"On a sample of real Qwen-Image activations, VC's worst error across the output and three gradients was {rule:.2f}\\% against its own FP64 rule. Its output differed from dense FP64 attention by {error:.2f}\\%. On a B200 with two 128-dimensional heads and 8,192 tokens, VC backward took {vc:.2f} ms versus {fa:.2f} ms for dense FA2. These results establish a working backward prototype and a measurable time cost in this configuration."
-            interpretation = f"The high-precision and finite-difference tests support the stated straight-through training rule. On the captured layer sample, the VC kernel closely reproduced that rule while still changing the output of dense attention. Its 8,192-token backward took {vc / fa:.2f} times as long as dense FA2 with these two heads. The current implementation pays for grouping and restores block means using exact softmax mass. It operates on decoded BF16 MMA inputs. Shape, density, the amount of preprocessing, and hardware each affect an operator comparison."
+            report_abstract = f"On activations taken from a real Qwen layer, the GPU output and gradients deviated from our FP64 rule by at most {rule:.2f}\\%. The VC output differed from ordinary dense attention by {error:.2f}\\%. At 8,192 tokens and two heads of width 128, VC took {vc:.2f} ms for backward on a B200. FA2 took {fa:.2f} ms."
+            interpretation = f"For this version we would use dense FA2 if the goal were to finish the portrait fit quickly. At 8,192 tokens on two heads, our backward alone took {vc / fa:.2f} times the FA2 time. Dense Q/K, value grouping, exact mass restoration and decoded BF16 tensor-core products all remain in our prototype. A profiler or a timing ablation would be needed to assign that whole gap to any one of them. The gradient checks tell us precisely which rule the CUDA code implemented. They say less about what that rule costs or what a diffusion model learns under it."
+
         if args.qwen_summary:
             with (args.qwen_summary / "summary.csv").open() as stream:
                 qwen = {r["method"]: r for r in csv.DictReader(stream)}
             assert set(qwen) == {"Dense FA2", "Sparse (FA4)", "PiSA (FA4)", "VC-Attention"}
             v, f = qwen["VC-Attention"], qwen["Dense FA2"]
-            report_abstract += f" On 1,000 matched fine-tuning steps, the final VC sample reached {float(v['final_image_psnr_db']):.2f} dB PSNR, versus {float(f['final_image_psnr_db']):.2f} dB for FA2."
-            interpretation += f" VC's final 20-step mean loss was {float(v['final_20_relative_to_fa2']):.3f} times FA2's, and the median paired per-step ratio was {float(v['median_step_loss_ratio_to_matched_fa2']):.3f}. No nonfinite gradient or loss passed the four-run validation. VC consumed {float(v['training_seconds']) / float(f['training_seconds']):.2f} times FA2's synchronized training time on separate B200 hosts. The result supports learning under the proposed surrogate on this prompt, with a latency cost and an observable reconstruction gap. A broader prompt set and repeated seeds would test whether that tradeoff persists."
+            report_abstract = (
+                f"After 1,000 matched fine-tuning steps, VC recovered the target at {float(v['final_image_psnr_db']):.2f} dB PSNR. Dense FA2 reached {float(f['final_image_psnr_db']):.2f} dB and finished sooner. "
+                + report_abstract
+            )
+            interpretation += f" For Qwen, compare the final 20 losses first: VC averaged {float(v['final_20_relative_to_fa2']):.3f} times the dense value. Across the whole run its median per-step ratio was {float(v['median_step_loss_ratio_to_matched_fa2']):.3f} on exactly matched draws. All four jobs completed with finite losses and gradients. The synchronized VC training time was {float(v['training_seconds']) / float(f['training_seconds']):.2f} times FA2's on separate B200 hosts. We can learn this one portrait with the proposed backward. We have yet to establish the same result on another prompt, a different seed, or a faster native FP8 implementation."
+
         emit(work, "abstractresults", report_abstract)
         parts = numerical_table(records)
         if parts:
             parts = [r"\newpage\secname{Numerical results}", *parts]
         parts += timing_plot(work, records) + toy_table(work, records)
+        qwen_text = []
         if args.qwen_summary:
-            parts += qwen_panels(work, args.qwen_summary)
+            qwen_text = qwen_panels(work, args.qwen_summary)
             visual = HERE / "qwen-observations.tex"
             if visual.is_file():
-                parts.append(visual.read_text())
+                qwen_text.append(visual.read_text())
+        emit(work, "qwenresults", "\n".join(qwen_text))
         emit(work, "studyresults", "\n".join(parts).replace(r"\newpage", ""))
         if not args.qwen_summary:
             interpretation += " A conclusion about the final memorization task awaits the four matched Qwen-Image loss records and decoded outputs."
