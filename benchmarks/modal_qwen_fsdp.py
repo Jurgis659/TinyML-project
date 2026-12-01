@@ -68,7 +68,7 @@ def main():
         image = image.add_local_file(Path(__file__), "/root/modal_qwen_fsdp.py")
         app = modal.App("tinyml-pretrained-qwen-fsdp")
         function = app.function(
-            image=image, gpu=f"B200:{args.allocated}", cpu=16, memory=131072,
+            image=image, gpu=f"B200:{args.allocated}", cpu=(16, 16), memory=(131072, 131072),
             max_containers=1, retries=0, timeout=args.timeout_seconds, startup_timeout=300, scaledown_window=5,
             volumes={str(RESULTS): modal.Volume.from_name(RESULT_VOLUME),
                      "/models": modal.Volume.from_name(MODEL_VOLUME).with_mount_options(read_only=True)},
