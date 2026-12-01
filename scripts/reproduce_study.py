@@ -34,6 +34,8 @@ def figures(python, results, output, kernels_only, dry_run, run):
         qwen = study / "qwen"
         run([*python, "benchmarks/qwen_image/summarize.py", *(qwen / m for m in PROPOSAL),
              "--output", output / "qwen"])
+        run([*python, "docs/report/paired_noise.py", output / "qwen/loss-per-step.csv",
+             "--output", output / "qwen/noise-strata.json"])
 
 
 def full(args, out, run, env):

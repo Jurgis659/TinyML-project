@@ -26,6 +26,7 @@ The pilot figures use the repository's existing image reconstructions and B200 J
 | Did each kernel implement its specified gradient rule? | [Synthetic inputs](../../benchmarks/results/proposal-study/synthetic/README.md) and [activations captured from Qwen block 30](../../benchmarks/results/proposal-study/captured/README.md) |
 | Where did the approximation and runtime costs arise? | [Component ablations](../../benchmarks/results/proposal-study/vc-ablation/README.md) and [same-host B200 timing and memory](../../benchmarks/results/proposal-study/timing/README.md) |
 | Did it learn on held-out points? | [Four toy functions across eight methods](../../benchmarks/results/proposal-study/toy/README.md) |
+| Which noise levels account for large step-loss excursions? | [Four matched noise strata](../../benchmarks/results/proposal-study/qwen/noise-analysis/noise-strata.json), computed from the same 1,000 timesteps per method. The figures command regenerates this analysis. |
 | What did the four pretrained runs produce? | [Final images](../../benchmarks/results/proposal-study/qwen/summary/final-samples.png), [matched-step loss table](../../benchmarks/results/proposal-study/qwen/summary/loss-per-step.csv), and [summary statistics](../../benchmarks/results/proposal-study/qwen/summary/summary.csv) |
 | How did sharding affect the actual Qwen training step? | [Matched one- and two-rank measurements on a two-B200 host](../../benchmarks/results/proposal-study/qwen-fsdp/two-b200-host/README.md) |
 
