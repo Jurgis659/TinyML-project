@@ -159,7 +159,7 @@ def report(records, out):
     fig.savefig(out / "final-samples.png",dpi=150)
     plt.close(fig)
     with (out/"summary.csv").open("w",newline="") as f:
-        writer=csv.DictWriter(f,fieldnames=summary[0])
+        writer=csv.DictWriter(f,fieldnames=summary[0],lineterminator="\n")
         writer.writeheader()
         writer.writerows(summary)
 
