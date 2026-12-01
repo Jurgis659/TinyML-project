@@ -405,8 +405,8 @@
       const data = JSON.parse(document.getElementById("evidence").textContent);
       const tabs = {
         forward: [
-          "Run a forward pass", "Compute VC-Attention in your browser",
-          "Run a small deterministic forward pass locally and compare every output channel with the saved PyTorch FP64 surrogate. The example uses one head, 64 channels and two tiles of 128 keys."
+          "Run the prototype", "Compute VC-Attention in your browser",
+          "Run a forward and backward pass locally and compare every output and gradient with the saved PyTorch surrogate. The example uses one head, 64 channels and two tiles of 128 keys."
         ],
         components: [
           "Component study",
@@ -421,12 +421,12 @@
         timings: [
           "Latency",
           "Attention latency",
-          "Compare whole attention calls at the same sequence length. Lower synchronized wall time means faster execution. The combined measurement includes grouping and preprocessing.",
+          "Compare synchronized attention calls at the same sequence length. The proposal uses VC, dense FA2, Sparse FA4 and PiSA (FA4). The team also measured dense FA4, the single-pass PiSA CUDA engine and its independent SageBwd reconstruction.",
         ],
         toys: [
           "Function fits",
           "Learning four functions",
-          "Each optimizer step receives newly drawn inputs. Examine the curves and held-out scores from the fixed evaluation grid.",
+          "Each optimizer step receives newly drawn inputs. Choose a method to compare its learned curve with the target on a fixed held-out grid.",
         ],
         image: [
           "Image fine-tuning",
@@ -848,18 +848,39 @@
           const s = samples.find((x) => x.step === step);
           out.append(figure(s.photo, m, s.psnr.toFixed(2) + " dB PSNR"));
         }
-        note(
-          "Previews are resized for this page. PSNR is computed from the full-resolution fixed-seed sample against the target.",
-        );
+        note("Previews are resized for this page. Higher PSNR means closer pixel agreement with the 512 × 512 target. These four methods used the same starting LoRA weights in the pretrained 20.43B-parameter transformer.");
+        stage.append(node("h3", "Flow-matching training loss"));
+        const axis = select("Loss horizontal axis", "lossAxis", ["Optimizer step", "Wall time (seconds)"], "Optimizer step");
+        const canvas = node("canvas", undefined, "plot");
+        canvas.setAttribute("role","img");canvas.setAttribute("aria-label","Mean flow-matching loss by method and "+axis);
+        stage.append(canvas);
+        requestAnimationFrame(()=>drawLoss(canvas, axis));
+        const lg = node("p",undefined,"legend");
+        Object.keys(data.training).forEach((method,i)=>{const s=node("span"), sw=node("b");sw.style.background=lossColors[i];s.append(sw,document.createTextNode(method));lg.append(s);});
+        stage.append(lg);
+        table(["Method","Final-20 mean loss","Training wall (s)","Peak allocation (GiB)"],Object.entries(data.training).map(([m,t])=>[m,t.last20.toPrecision(4),t.seconds.toFixed(1),t.peak.toFixed(1)]));
+        note("Each curve shows means of 20 consecutive steps on a logarithmic vertical axis. Training wall time excludes checkpoint image generation. Methods ran on separate B200 allocations.");
+      }
+      const lossColors = ["#143e42","#bd651f","#5d71a4","#8b3862"];
+      function drawLoss(canvas,axis){
+        const dpr=window.devicePixelRatio||1,w=Math.max(240,canvas.clientWidth),h=265;
+        canvas.width=w*dpr;canvas.height=h*dpr;const g=canvas.getContext("2d");g.scale(dpr,dpr);
+        const key=axis==="Optimizer step"?"step":"seconds";
+        const rows=Object.values(data.training).flatMap(t=>t.bins);
+        const xmax=Math.max(...rows.map(r=>r[key]));
+        const lo=Math.floor(Math.log10(Math.min(...rows.map(r=>r.mean_loss).filter(x=>x>0))));
+        const hi=Math.max(lo+1,Math.ceil(Math.log10(Math.max(...rows.map(r=>r.mean_loss)))));
+        const X=x=>48+x/xmax*(w-72),Y=y=>h-38-(Math.log10(Math.max(10**lo,y))-lo)/(hi-lo)*(h-58);
+        g.font="12px system-ui";g.fillStyle="#435559";g.strokeStyle="#dce6de";
+        for(let power=lo;power<=hi;power++){const y=10**power;g.fillText(y.toPrecision(1),2,Y(y)+3);g.beginPath();g.moveTo(46,Y(y));g.lineTo(w-24,Y(y));g.stroke();}
+        for (const x of [0,xmax/2,xmax])g.fillText(x.toFixed(0),X(x)-7,h-21);
+        g.textAlign="center";g.fillText(axis,w/2,h-3);g.textAlign="start";
+        Object.values(data.training).forEach((t,i)=>{g.strokeStyle=lossColors[i];g.lineWidth=2.2;g.beginPath();t.bins.forEach((r,j)=>{if(j)g.lineTo(X(r[key]),Y(r.mean_loss));else g.moveTo(X(r[key]),Y(r.mean_loss));});g.stroke();});
       }
       function scaling() {
-        const host = select(
-          "Allocation",
-          "scaleHost",
-          Object.keys(data.scaling),
-          "two-b200-host",
-          (s) => s.replaceAll("-", " "),
-        );
+        const hosts = Object.keys(data.scaling);
+        const mostMeasurements = hosts.reduce((winner, entry) => data.scaling[entry].length > data.scaling[winner].length ? entry : winner, hosts[0]);
+        const host = select("Allocation", "scaleHost", hosts, mostMeasurements, (s) => s.replaceAll("-", " "));
         const rows = data.scaling[host];
         if (!rows) {
           pending(

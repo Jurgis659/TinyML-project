@@ -92,10 +92,6 @@ We evaluated three baseline implementations on four noncausal synthetic inputs w
 \input{baselinechecks}
 \figcap{Maximum relative RMS error, maximum same-rule BF16 rounding error, minimum cosine similarity, and observed bitwise agreement between repeated tensors. Each aggregate uses all four cases per backend.}
 \input{unequal}
-\subname{Independent SageBwd reconstruction}
-We separately reconstructed Algorithms 1 and 2 of SageBwd [5]. The published rule quantizes six matrix products to INT8. The score-gradient precursor $dP=dO\,V^\top$ retains higher precision. We implement the quantized products directly and compare against an independent explicit oracle using the same quantization choices. Short tails, ordinary inputs, sharply peaked scores and zero-valued inputs exercise both FP16 and BF16 storage. The increased error against dense attention in some cases is a consequence of the low-bit rule and warrants a separate training-quality measurement.
-\input{sagechecks}
-\figcap{Largest relative $L_2$ error over output and three gradients. The first error compares our GPU reconstruction with its oracle. The second compares the quantized rule with dense FP64. Equal cases count repeated runs that agreed bitwise. The reconstruction's measured times cannot establish the speed of the authors' implementation.}
 \input{studyresults}
 
 
@@ -107,7 +103,7 @@ The repository includes the high-precision reference, finite-difference tests, b
 
 \secname{Contributions and materials}
 \input{contributions}
-The team's \href{https://github.com/Jurgis659/TinyML-project/pull/1}{review branch} contains the implementation and experiment commands. Access requires membership in the project repository. From the repository root, the VC gradient check can be rerun on a suitable GPU with:
+The team's \href{https://github.com/Jurgis659/TinyML-project/pull/1}{implementation branch} contains the kernels and experiment commands. The \href{https://github.com/Jurgis659/TinyML-project/pull/2}{validated study branch} packages measured evidence and the presentation. Access requires membership in the project repository. Our team also prepared an \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/demo/index.html}{offline demonstrator} and a \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/demo/walkthrough.mp4}{recorded walkthrough} for reviewing the measurements. Download the HTML to use its controls locally. From the repository root, the VC gradient check can be rerun on a suitable GPU with:
 \begin{verbatim}
 PYTHONPATH=src:tests python benchmarks/proposal_vc_preflight.py \
   --output /tmp/vc-preflight.json
@@ -124,6 +120,10 @@ PYTHONPATH=src:tests python benchmarks/proposal_vc_preflight.py \
 \vspace{.65em}
 \textbf{Acknowledgment.} We used AI assistance for drafting, implementation, and analysis.
 \clearpage\appendix
+\secname{Independent SageBwd reconstruction}
+We separately reconstructed Algorithms 1 and 2 of SageBwd [5]. The published rule quantizes six matrix products to INT8. The score-gradient precursor $dP=dO\,V^\top$ retains higher precision. We implement the quantized products directly and compare against an independent explicit oracle using the same quantization choices. Short tails, ordinary inputs, sharply peaked scores and zero-valued inputs exercise both FP16 and BF16 storage. The increased error against dense attention in some cases is a consequence of the low-bit rule and warrants a separate training-quality measurement.
+\input{sagechecks}
+\figcap{Largest relative $L_2$ error over output and three gradients. The first error compares our GPU reconstruction with its oracle. The second compares the quantized rule with dense FP64. Equal cases count repeated runs that agreed bitwise. The reconstruction's measured times cannot establish the speed of the authors' implementation.}
 \secname{Exploratory baseline experiments}
 Before implementing the four-way Qwen experiment, we ran a smaller test of the team's single-pass CUDA PiSA baseline. We fitted a coordinate-only network to a 32$\times$32 grayscale version of the portrait. Each step drew pixels from 768 training locations. The remaining 256 coordinates belonged to the same image. Dense FA4 and CUDA PiSA shared initialization, seed and optimizer for 1,000 B200 steps. PiSA's full step includes its reference forward and CUDA backward.
 \begin{center}

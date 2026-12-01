@@ -100,18 +100,40 @@ def forward_fixture():
                 for scale in scales}
     def pack(tensor):
         return base64.b64encode(tensor.view(torch.uint16).numpy().astype("<u2").tobytes()).decode("ascii")
-    return dict(q=pack(queries), k=pack(keys), v=pack(values), rows=256, width=64,
-                tile=128, expected=expected, seed=22026)
+    upstream = torch.randn(1, 1, 1, 64, generator=generator).to(torch.bfloat16)
+    adjoints = {}
+    for scale in scales:
+        adjoints[str(scale)] = []
+        for row in range(queries.shape[1]):
+            inputs = [(scale*queries[:, row:row+1].double()).requires_grad_(),
+                      keys.double().requires_grad_(), values.double().requires_grad_()]
+            value = vc_attention_reference(*inputs)
+            grads = torch.autograd.grad(value, inputs, upstream.double())
+            adjoints[str(scale)].append(
+                {label: base64.b64encode(grad.detach().numpy().astype("<f4").tobytes()).decode("ascii")
+                 for label, grad in zip(("dQ", "dK", "dV"), grads, strict=True)}
+            )
+    return dict(q=pack(queries), k=pack(keys), v=pack(values), upstream=pack(upstream), rows=256, width=64,
+                tile=128, expected=expected, adjoints=adjoints, seed=22026)
 
 
-def qwen_samples(paths):
+def qwen_results(paths):
     if not paths:
-        return {}
+        return {}, {}
     matched = qwen.load(paths)
-    return {qwen.METHODS[name]: [dict(step=v["step"], psnr=v["psnr_db"],
-                                      photo=photo(folder / f"sample-{v['step']:05}.png"))
-                                 for v in result["samples"]]
-            for name, (folder, result, _) in matched.items()}
+    samples, training = {}, {}
+    for name, (folder, result, rows) in matched.items():
+        label = qwen.METHODS[name]
+        samples[label] = [dict(step=v["step"], psnr=v["psnr_db"], photo=photo(folder / f"sample-{v['step']:05}.png"))
+                          for v in result["samples"]]
+        bins = []
+        for start in range(0, len(rows), 20):
+            batch = rows[start:start + 20]
+            bins.append(dict(step=batch[-1]["step"], seconds=batch[-1]["elapsed_training_seconds"],
+                             mean_loss=sum(r["loss"] for r in batch) / len(batch)))
+        training[label] = dict(bins=bins, last20=result["average_last_20_loss"],
+                               seconds=result["training_seconds"], peak=result["peak_cuda_bytes"] / 2**30)
+    return samples, training
 
 
 def main():
@@ -130,10 +152,11 @@ def main():
                                    for r in cfg["rows"]]
     published_runs = [ROOT / "benchmarks/results/proposal-study/qwen" / m for m in qwen.METHODS]
     qwen_paths = args.qwen_runs or (published_runs if all((p/"results.json").is_file() for p in published_runs) else None)
+    samples, training = qwen_results(qwen_paths)
     payload = dict(checks=checks, components=component_measures(), fixture=forward_fixture(), timings=timings, toys=toys, scaling=sites,
                    target=photo(ROOT / "benchmarks/qwen_study_inputs/target.png"),
                    prompt=(ROOT / "benchmarks/qwen_study_inputs/prompt.txt").read_text().strip(),
-                   samples=qwen_samples(qwen_paths))
+                   samples=samples, training=training)
     template = Path(__file__).with_name("template.html").read_text()
     assert template.count("__EVIDENCE__") == template.count("__FORWARD_CODE__") == 1
     template = template.replace("__FORWARD_CODE__", Path(__file__).with_name("forward.js").read_text())

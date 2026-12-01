@@ -12,7 +12,7 @@ The builder reads the VC preflight, the B200 scaling measurements, and study rec
 
 ## Live computation and walkthrough
 
-Choose **Run a forward pass** and click **Compute forward pass**. JavaScript groups 256 keys by their values, computes residual scales and E4M3 rounding, applies ExpCast, restores each tile mean, and normalizes the output for the selected query. It checks all 64 channels against a seeded PyTorch FP64 result. The browser uses CPU arithmetic. The other tabs analyze the recorded training and GPU benchmarks. For the full GPU study, follow the project reproduction commands with the appropriate GPU environment.
+Choose **Run the prototype** and click **Compute forward and backward**. JavaScript groups 256 keys by their values, computes residual scales and E4M3 rounding, applies ExpCast, restores each tile mean, and normalizes the output for the selected query. It checks all 64 output channels against the seeded PyTorch FP64 forward result and all 32,832 input-gradient entries against FP64 autograd results stored as FP32. The browser uses CPU arithmetic. The other tabs analyze the recorded training and GPU benchmarks. From the repo root, `python scripts/reproduce_study.py figures` regenerates benchmark and Qwen figures from the recorded data. Inspect the full GPU experiment commands with `python scripts/reproduce_study.py full --dry-run`. See the [study reproduction entry point](../../scripts/reproduce_study.py).
 
 The captioned private [walkthrough video](walkthrough.mp4) records the real local interface and its measured outputs. Rebuild it after regenerating the page. Supply the path to an installed Chromium browser or use the Playwright browser installation. On macOS, append `--voice Samantha` for offline synthesized narration.
 

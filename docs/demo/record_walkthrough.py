@@ -93,14 +93,14 @@ def make_video(html, output, chrome, voice):
             frame(page,label,caption,path)
             frames.append((path,caption))
 
-        panel("Run a forward pass",False)
+        panel("Run the prototype",False)
         capture("VC-Attention training study",
                 "We built a backward pass for value-smoothed attention and evaluated its gradients, execution time and training quality.")
-        panel("Run a forward pass")
-        page.get_by_role("button",name="Compute forward pass").click()
-        assert "All 64 channels match" in page.locator("[aria-live=polite]").inner_text()
-        capture("Reproducible forward pass",
-                "This button performs the actual forward computation in the browser. All 64 output channels agree with the Python reference to within one billionth.")
+        panel("Run the prototype")
+        page.get_by_role("button",name="Compute forward and backward").click()
+        assert "All 32,832 gradient entries match" in page.locator("[aria-live=polite]").inner_text()
+        capture("Reproducible forward and backward",
+                "This button computes the forward and backward passes locally. The browser checks all 64 output channels and all 32,832 input gradients against the Python reference.")
         panel("Component study")
         select("Input","captured")
         select("V-Smooth","Disabled")

@@ -95,7 +95,7 @@ function evenInteger(x) {
   return x - low === 0.5 ? low + (low % 2 !== 0) : Math.round(x);
 }
 
-function calculateForward(rowIndex, sharpness) {
+function calculateForwardAndBackward(rowIndex, sharpness) {
   const { q, k, v, width, tile, expected } = data.fixture;
   const query = bf16Rows(q, width)[rowIndex];
   const keys = bf16Rows(k, width);
@@ -118,6 +118,9 @@ function calculateForward(rowIndex, sharpness) {
   let maximum = -Infinity,
     denominator = 0;
   const result = new Float64Array(width);
+  const scoreLogits = new Float64Array(values.length);
+  const encodedExp = new Float64Array(values.length);
+  const prefixMaximum = new Float64Array(values.length);
   for (const { indices, mean } of tiles) {
     const scores = indices.map(
       (i) => (sharpness * dot(query, keys[i])) / Math.sqrt(width),
@@ -134,6 +137,9 @@ function calculateForward(rowIndex, sharpness) {
         Math.min(120, evenInteger(shifted * (8 * Math.LOG2E) + 119.65)),
       );
       const approx = e4m3(code) / 256;
+      scoreLogits[indices[t]] = score;
+      encodedExp[indices[t]] = approx;
+      prefixMaximum[indices[t]] = nextMax;
       for (let j = 0; j < width; j++) {
         const residual = values[indices[t]][j] - mean[j];
         result[j] +=
@@ -148,7 +154,52 @@ function calculateForward(rowIndex, sharpness) {
   const maxError = Math.max(
     ...result.map((x, j) => Math.abs(x - reference[j])),
   );
-  return { result, reference, maxError };
+  const gradient = bf16Rows(data.fixture.upstream, width)[0];
+  const dQ = new Float64Array(width);
+  const dK = new Float64Array(values.length * width);
+  const dV = new Float64Array(values.length * width);
+  const outputDot = dot(gradient, result);
+  for (const { indices, mean } of tiles) {
+    let meanCorrection = 0;
+    for (const i of indices) {
+      const exact = Math.exp(scoreLogits[i] - maximum) / denominator;
+      const rounded =
+        (encodedExp[i] * Math.exp(prefixMaximum[i] - maximum)) / denominator;
+      meanCorrection += exact - rounded;
+      let valueDot = 0;
+      for (let j = 0; j < width; j++) {
+        const residual =
+          roundFp8((values[i][j] - mean[j]) / scales[j]) * scales[j];
+        valueDot += gradient[j] * (mean[j] + residual);
+        dV[i * width + j] = rounded * gradient[j];
+      }
+      const scoreGradient = (exact * (valueDot - outputDot)) / Math.sqrt(width);
+      for (let j = 0; j < width; j++) {
+        dQ[j] += scoreGradient * keys[i][j];
+        dK[i * width + j] = scoreGradient * sharpness * query[j];
+      }
+    }
+    for (const i of indices)
+      for (let j = 0; j < width; j++)
+        dV[i * width + j] += (meanCorrection / indices.length) * gradient[j];
+  }
+  const oracle = data.fixture.adjoints[String(sharpness)][rowIndex];
+  const gradientErrors = Object.entries({ dQ, dK, dV }).map(
+    ([label, actual]) => {
+      const bytes = Uint8Array.from(atob(oracle[label]), (c) =>
+        c.charCodeAt(0),
+      );
+      const decoded = new DataView(bytes.buffer);
+      let maxAbs = 0;
+      for (let i = 0; i < actual.length; i++)
+        maxAbs = Math.max(
+          maxAbs,
+          Math.abs(actual[i] - decoded.getFloat32(i * 4, true)),
+        );
+      return { label, count: actual.length, maxAbs };
+    },
+  );
+  return { result, reference, maxError, gradientErrors };
 }
 
 function forward() {
@@ -168,16 +219,17 @@ function forward() {
   );
   stage.append(node("h3", "256 keys · FP64 arithmetic"));
   note(
-    "The input contains fixed, seeded BF16 queries, keys and values. The button recomputes the value ordering, tile means, E4M3 residuals and normalized attention output on this device.",
+    "The input contains fixed, seeded BF16 queries, keys and values. The button computes the grouped forward pass and the three input gradients for a fixed upstream vector on this device.",
   );
-  const button = node("button", "Compute forward pass", "compute");
+  const button = node("button", "Compute forward and backward", "compute");
   button.type = "button";
   stage.append(button);
   const output = node("div");
   output.setAttribute("aria-live", "polite");
   stage.append(output);
   button.addEventListener("click", () => {
-    const { result, reference, maxError } = calculateForward(row, sharpness);
+    const { result, reference, maxError, gradientErrors } =
+      calculateForwardAndBackward(row, sharpness);
     output.replaceChildren();
     const message =
       maxError < 1e-9
@@ -191,6 +243,23 @@ function forward() {
           maxError.toExponential(2) +
           ".",
         "status",
+      ),
+    );
+    const adjointCheck = node(
+      "p",
+      gradientErrors.every((x) => x.maxAbs < 1e-6)
+        ? "All 32,832 gradient entries match the FP32-stored autograd oracle within 1e−6."
+        : "One or more calculated gradients exceed the 1e−6 absolute tolerance.",
+      "status",
+    );
+    output.append(adjointCheck);
+    output.append(
+      node(
+        "p",
+        gradientErrors
+          .map((x) => x.label + " maximum error " + x.maxAbs.toExponential(2))
+          .join(" · "),
+        "note",
       ),
     );
     const preview = node("p", "First six output channels", "note");
