@@ -54,7 +54,10 @@ def full(args, out, run, env):
     run(["uv", "pip", "install", "--python", python, "--only-binary", ":all:", "--overrides", overrides,
          "--constraints", "benchmarks/qwen_image/linux-cu130-py312.txt", f"torch @ {TORCH_WHEEL}",
          *FA4_PACKAGES, *QWEN_PACKAGES, "hf-xet==1.8.0", *PLOT_PACKAGES[:2]])
-    run([python, "-c", "import torch; assert 'B200' in torch.cuda.get_device_name(0); print(torch.__version__, torch.cuda.get_device_name(0))"])
+    required_gpus = 8 if args.include_scaling else 1
+    run([python, "-c", f"import torch; assert torch.cuda.device_count() >= {required_gpus} and "
+         f"all('B200' in torch.cuda.get_device_name(i) for i in range({required_gpus})); "
+         "print(torch.__version__, torch.cuda.get_device_name(0))"])
     env["NUNCHUX_ATTNBWD_PISA_CUDA_LIB"] = str(out / "libpisa.so")
     run(["bash", "scripts/build_pisa_cuda.sh", env["NUNCHUX_ATTNBWD_PISA_CUDA_LIB"]])
 
@@ -96,6 +99,12 @@ def full(args, out, run, env):
     run([python, "benchmarks/proposal_vc_ablation.py", "--captured", fixture,
          "--output", study / "vc-ablation/metrics.json"])
     figures([python], results, out / "figures", False, args.dry_run, run)
+    if args.include_scaling:
+        for workers in (1, 2, 4, 8):
+            for method in ("fa4", "pisa-single"):
+                run([python, "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={workers}",
+                     "benchmarks/one_image/scaling.py", "--backend", method, "--steps", "1000", "--warmup", "3",
+                     "--output", results / "scaling" / f"{method}-{workers}.json"])
 
 
 def main():
@@ -105,6 +114,8 @@ def main():
     plot.add_argument("--results", type=Path, default=ROOT / "benchmarks/results")
     plot.add_argument("--kernels-only", action="store_true", help="explicitly omit the Qwen loss and sample panels")
     train = sub.add_parser("full", help="install study pins in an isolated venv and run all single-GPU experiments")
+    train.add_argument("--include-scaling", action="store_true",
+                       help="also run the separate fixed-work FA4/PiSA comparison on an eight-B200 node")
     train.add_argument("--model-dir", type=Path, default=ROOT / "build/pretrained/Qwen-Image",
                        help="persist and reuse the pinned public snapshot here")
     for p in (plot, train):
