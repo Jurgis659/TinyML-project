@@ -179,10 +179,16 @@ launches everything. Two variants.
    `rowsum(dO * O)` (unless `delta` is passed), the order-2 row term and its tile's part
    of `dh`;
 3. the `dh` reduce (parts summed in tile order, times `scale / S`, to bf16);
-4. the virtual-token dK/dV over 512-row query slices (partials summed in slice order by
-   the next kernel);
+4. the virtual-token dK/dV (`dkc`, `dvbar` per chunk). It needs the P and dS of every
+   query row against the virtual tokens, which the dQ program of the row's tile has just
+   formed. Up to 128 chunks (S <= 16384: one block of virtual tokens) each dQ program
+   therefore forms its tile's part itself, `G^T q` and `P^T dO`, two matmuls on tiles it
+   already holds; past that a kernel of its own evaluates them again over 512-row query
+   slices. Either way a small kernel sums the parts in ascending order;
 5. dK/dV, one program per chunk: the exact half over the query tiles that keep the chunk,
-   then the scatter epilogue.
+   then the scatter epilogue. A small kernel before it sorts the chunks by how many
+   query tiles keep them, and the programs are laid out in that order (see "Where the
+   time goes"); the order changes no result.
 
 No atomics, fixed reduction order: two runs are bit-identical, and with every chunk kept
 `dv` is bit-identical to `pisa_triton`'s.
@@ -268,73 +274,213 @@ GPU time, microseconds:
 
 | B | S | H | density | dense FA4 | dense FA4, ordered | FA4 sparse (exact half only) | `fa4` engine | `triton` | `cuda` | `cuda_single` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 4096 | 8 | 0.25 | 143 | 175 | 86 | 1051 | 260 | 173 | 163 |
-| 1 | 4096 | 8 | 0.5 | 142 | 177 | 96 | 1056 | 306 | 210 | 174 |
-| 1 | 8192 | 8 | 0.25 | 509 | 576 | 207 | 2002 | 543 | 426 | 361 |
-| 1 | 8192 | 8 | 0.5 | 509 | 573 | 310 | 2106 | 891 | 644 | 485 |
-| 1 | 4224 | 24 | 0.25 | 440 | 485 | 189 | 2266 | 573 | 397 | 360 |
-| 1 | 4224 | 24 | 0.5 | 439 | 488 | 268 | 2347 | 831 | 567 | 460 |
-| 2 | 4224 | 24 | 0.5 | 840 | 950 | 533 | 5150 | 1695 | 1033 | 843 |
+| 1 | 4096 | 8 | 0.25 | 144 | 176 | 86 | 1064 | 261 | 135 | 132 |
+| 1 | 4096 | 8 | 0.5 | 144 | 176 | 96 | 1075 | 308 | 163 | 135 |
+| 1 | 8192 | 8 | 0.25 | 512 | 583 | 208 | 2012 | 544 | 316 | 255 |
+| 1 | 8192 | 8 | 0.5 | 513 | 577 | 311 | 2115 | 891 | 532 | 408 |
+| 1 | 4224 | 24 | 0.25 | 442 | 487 | 190 | 2280 | 573 | 309 | 282 |
+| 1 | 4224 | 24 | 0.5 | 442 | 484 | 268 | 2356 | 834 | 467 | 380 |
+| 2 | 4224 | 24 | 0.5 | 848 | 982 | 514 | 5159 | 1695 | 878 | 728 |
 
 Wall, microseconds:
 
 | B | S | H | density | dense FA4 | dense FA4, ordered | FA4 sparse (exact half only) | `fa4` engine | `triton` | `cuda` | `cuda_single` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 4096 | 8 | 0.25 | 192 | 235 | 146 | 2127 | 764 | 229 | 225 |
-| 1 | 4096 | 8 | 0.5 | 192 | 236 | 158 | 2792 | 870 | 269 | 237 |
-| 1 | 8192 | 8 | 0.25 | 554 | 628 | 265 | 3483 | 928 | 485 | 421 |
-| 1 | 8192 | 8 | 0.5 | 551 | 628 | 366 | 3612 | 1200 | 699 | 544 |
-| 1 | 4224 | 24 | 0.25 | 481 | 535 | 241 | 3825 | 998 | 456 | 421 |
-| 1 | 4224 | 24 | 0.5 | 482 | 537 | 320 | 3912 | 1187 | 622 | 517 |
-| 2 | 4224 | 24 | 0.5 | 883 | 976 | 552 | 5997 | 2034 | 1086 | 900 |
+| 1 | 4096 | 8 | 0.25 | 193 | 232 | 147 | 2199 | 786 | 197 | 194 |
+| 1 | 4096 | 8 | 0.5 | 192 | 231 | 155 | 2247 | 668 | 220 | 196 |
+| 1 | 8192 | 8 | 0.25 | 559 | 633 | 262 | 3075 | 947 | 375 | 313 |
+| 1 | 8192 | 8 | 0.5 | 559 | 633 | 367 | 3187 | 1310 | 592 | 471 |
+| 1 | 4224 | 24 | 0.25 | 485 | 540 | 242 | 3387 | 900 | 369 | 343 |
+| 1 | 4224 | 24 | 0.5 | 485 | 537 | 319 | 3457 | 1133 | 526 | 441 |
+| 2 | 4224 | 24 | 0.5 | 896 | 991 | 556 | 6111 | 2013 | 934 | 788 |
 
 So, among complete PiSA backwards, `cuda_single` is 1.2 to 1.3 times faster than `cuda`
-at density 0.5 and 1.05 to 1.2 at 0.25, 1.5 to 2 times faster than `triton` in GPU time
-(2 to 3.7 in wall time) and 4 to 6 times faster than the composite (6 to 12 in wall
-time). Against the
-dense FA4 backward, in GPU time: at density 0.25 it is 14% slower at S = 4096, H = 8
-and 18 to 29% faster at the larger sizes; at density 0.5 it is 23% slower at S = 4096,
-H = 8, level at S = 4224, H = 24 (5% slower at B = 1, equal at B = 2) and 5% faster at
-S = 8192, H = 8.
+at density 0.5 and 1.02 to 1.24 at 0.25, 2.0 to 2.3 times faster than `triton` in GPU
+time (2.6 to 4 in wall time) and 5.2 to 8.1 times faster than the composite (6.8 to 12
+in wall time). Against the dense FA4 backward, in GPU time, it is faster on every row:
+at density 0.25 by 8% at S = 4096, H = 8 and by 36 to 50% at the larger sizes; at
+density 0.5 by 6% at S = 4096, H = 8, 14% at S = 4224, H = 24 (both batch sizes) and 20%
+at S = 8192, H = 8.
 
 ### Where the time goes
 
 Per 128 x 128 block pair, SM time with every chunk kept: dense FA4 1.9 to 2.0 us (2.1
 to 2.2 us with `FA_DISABLE_2CTA=1`, which gives it this kernel's 128-row tiles); the
 single-pass program 2.9 to 3.1 us; the two-pass kernels 2.1 (dQ) plus 2.3 to 2.5 (dK/dV),
-4.4 to 4.6 together. The single pass is slower than FA4 per pair by the dQ hand-off: it shares the
-compute warps here (see registers above), and FA4's two-CTA tiles halve the reduce-add
-traffic.
+4.4 to 4.6 together (these four were measured before the change in the next paragraph,
+which took about a tenth off each kernel: with every chunk kept at S = 8192, H = 8 the
+single-pass dK/dV kernel went from 734 to 663 us, the two-pass kernels from 538 and 591
+to 486 and 527). The single pass is slower than FA4 per pair by the dQ hand-off: it
+shares the compute warps here (see registers above), and FA4's two-CTA tiles halve the
+reduce-add traffic.
 
-With no chunk kept the kernels still take 62 us (S = 4096, H = 8), 120 us (S = 8192,
-H = 8) and 173 us (S = 4224, H = 24) in the two-pass variant, 71, 128 and 187 us in the
-single pass: the virtual tokens, the `dh` scatter and about 10 us of fixed cost per
-program, whatever the density. That is 39% of a dense FA4 backward at S = 4224, H = 24
-and is what now keeps density 0.5 from beating it there. The dK/dV programs are also
-unbalanced on these benchmark tensors (the gate keeps the same chunks in every tile, so
-a quarter of the programs carry all the work at density 0.25), which costs a quarter of
-that kernel at S = 4096, H = 8.
+A tenth of every one of these numbers used to be a layout mistake: the thread that issues
+the TMA loads sat in the same warp as the thread that issues the MMAs. A warp runs one
+instruction stream at a time and an MMA holds its issuing thread about as long as it
+runs, so every load of the next item waited behind the MMAs of the current one. With a
+warp of its own for the loads (the internal forward kernels in nunchux-kernels keep the
+producer and the MMA issuer in separate warps for this reason) the two-pass backward is 7
+to 10% faster and the single pass 5 to 10%, bit for bit the same results.
+
+With no chunk kept the kernels still take 60 us (S = 4096, H = 8), 125 us (S = 8192,
+H = 8) and 162 us (S = 4224, H = 24) in the two-pass variant, 69, 131 and 176 us in the
+single pass: the virtual tokens, the `dh` scatter and 9 to 13 us of fixed cost per
+program, whatever the density. That is 37 to 40% of a dense FA4 backward at S = 4224,
+H = 24 and is what keeps density 0.5 from beating it there.
+
+The virtual-token dK/dV used to be a kernel of its own at every length (14 to 31 us on
+these shapes: its programs load q and dO again and evaluate again the P and dS the dQ
+programs had). Forming it inside the dQ programs costs each of them 2.2 us (below) and
+the kernel that sums the parts 4 to 9 us, so what it gains depends on the shape: both
+variants are 1 to 4% faster at S = 4096 and S = 4224 (9% with no chunk kept at S = 4224,
+H = 24), level to 2% slower at S = 8192, H = 8, where the old kernel was one round of
+128 programs. The parts are per query tile, four times as many as per slice: with N
+chunks, `8 N^2 D` bytes of workspace per head for the two arrays (27 MB at S = 4224,
+H = 24, 403 MB at S = 16384, H = 24), next to the `4 N D^2` per head of the `dh` parts
+(52 MB and 201 MB). `dk` and `dv`
+are the same sums in another fp32 order than before the change (one unit in the last
+place in at most 0.03% of the elements); `dq` of the two-pass variant is unchanged bit
+for bit, and the two variants still agree bit for bit in `dk` and `dv`.
+
+The dK/dV programs are of very different lengths: a program walks every query tile that
+keeps its chunk, and on these benchmark tensors the gate keeps the same chunks in every
+tile, so at density 0.25 a quarter of the programs carry all the work. The SMs take the
+programs in grid order as they come free; in chunk order a long program that starts late
+then decides when the kernel ends while other SMs idle. So a small kernel (K2B, 3 to 6
+us; 12 us when every chunk is kept) counts the tiles per chunk from the masks the dQ
+programs publish and sorts the chunks, most kept first, and the dK/dV programs take
+their chunk from that order. It takes 6 to 32% off the single-pass dK/dV kernel and made
+the whole backward up to 22% faster at density 0.25 (S = 8192, H = 8), 6 to 12% at
+S = 4096, 1 to 5% at density 0.5 on the larger sizes; with nothing to balance (no chunk
+or every chunk kept) it costs its own 3 to 12 us, and at B = 2, S = 4224, H = 24, where
+there are ten programs per SM anyway, the single pass came out 2% slower.
+
+Programs that take several chunks, one after the other off a shared counter, do not help
+(measured twice on the single pass). With a loop around the chunk body the program goes
+past its 168 registers: 1380 bytes of spills, three times slower. With the body written
+out four times (192 bytes of spills) and the next chunk's k and v loading under the
+current chunk's epilogue, the gradients are the same bits and the kernel is slower: 6 to
+9% at densities 0.25 and 0.5 (S = 4224, H = 24), 5% with every chunk kept, 55% with
+none. The load it was meant to hide is already hidden: a program's first 2.5 us go to
+the kept scan and the scatter vectors, which are global loads, and k and v land under
+them. And once every SM runs such a program the scan, the scatter matmuls and the
+combining each take about twice as long: 14 to 17 us per chunk without items, against
+9.5 for the same binary held to one chunk per program; on 9 or 33 SMs the two are within
+1 us of each other. Why is not established. One rule came out of it: `mbarrier.init` on
+a barrier that has already completed a phase is undefined, and here that barrier never
+completes again; it has to be given up with `mbarrier.inval` first.
 
 What that fixed cost is made of (S = 4224, H = 24, no chunk kept, the issuing thread's
 time between the program's synchronisation points, microseconds per program):
 
 | | dQ program (virtual tokens only) | dK/dV program with no item |
 | --- | --- | --- |
-| until the owner tiles have landed | 3.4 | 3.5 |
+| until the owner tiles have landed (dK/dV: kept scan and scatter vectors, 2.5) | 3.4 | 3.1 |
 | order-2 prologue and the virtual item | 4.1 | - |
 | part of `dh`: rescale q, matmul, staging | 2.1 | - |
-| `dhb` load (issued in the epilogue) and the scatter matmuls | - | 2.2 |
-| centring, combining, staging | - | 0.7 |
-| until the staged tiles have been read by the TMA | 1.4 | 2.3 |
-| total | 11.0 | 8.7 |
+| its part of the virtual tokens' dkc / dvbar (up to 128 chunks) | 2.2 | - |
+| centring k and v | - | 1.8 |
+| the scatter matmuls (`dhb` has landed under the centring) | - | 0.9 |
+| combining, staging | - | 1.5 |
+| until the stores have completed | 1.4 | 1.2 |
+| total | 13.1 | 8.7 |
 
-So the floor is about three TMA round trips in series per program, in some 1600
-programs, more than it is work. Two things that do not help (measured): ending a program
-on the read of its staged tiles instead of the completion of the stores (no change, the
-read is the wait), and, in the single pass, dropping the fence or the read wait of the
-dQ hand-off (no gain; the reduce-adds themselves are 5 to 6% of that kernel, the rest of
-the hand-off is the TMEM loads and shared-memory stores). Unconstrained, the single-pass
+The 2.2 us of the dkc / dvbar part: 0.5 for leaving G and P in shared operand tiles
+instead of TMEM (the two matmuls need them transposed), 0.9 for the matmuls, which the
+issuing thread starts while the compute threads stage dq, 0.4 for staging the results
+and 0.4 for the stores. In the kernel that sums the parts a thread keeps 16 loads of
+each array in flight: one after the other it took 20 to 34 us instead of 4 to 9.
+
+So the floor is TMA and global-load round trips in series, plus 3.3 us of compute-thread
+work on shared memory in a dK/dV program, in some 1600 programs. Three things that do
+not help (measured): ending a program on the read of its staged tiles instead of the
+completion of the stores (no change, the read is the wait); issuing the `dhb` load as
+soon as a q stage is free instead of at the start of the centring (no change: it already
+lands under the centring); and, in the single pass, dropping the fence or the read wait
+of the dQ hand-off (no gain; the reduce-adds themselves are 5 to 6% of that kernel, the
+rest of the hand-off is the TMEM loads and shared-memory stores). Nor, for the dkc /
+dvbar part of the dQ program: issuing its two matmuls straight after the item while the
+compute threads meet on a barrier of their own (no gain, 2 to 3% slower in the two-pass
+dQ kernel), or one launch for the two kernels that sum parts (5 us slower at S = 4224,
+H = 24, 2 to 5 us faster on the H = 8 shapes). Unconstrained, the single-pass
 program wants 190 registers a thread.
+
+### What the internal forward kernels do, and what carries over
+
+The forward of this attention lives in nunchux-kernels (`kernels/src/attention/sm100/`:
+the MXFP8 exact half `sm100_attention_mxfp8.cuh`, the compensation fold
+`sm100_pisa_compensate.cuh`, design notes under `docs/sm100/`). Read against this
+backward on 2026-12-01:
+
+| their practice | here |
+| --- | --- |
+| the MMA issuer and every TMA producer in warps of their own | adopted: 5 to 10% (above) |
+| the hardware exponential without the denormal guard (`ex2.approx.ftz`) | adopted: 4 to 6%, same bits (below) |
+| P written as a code straight from the score, no exponential (their fp8 forward: one fused convert-and-pack per two values) | measured for bf16 codes: slower than the guard-free exponential (below); not adopted |
+| barriers initialised once, phase parities from cumulative counters across items | the rule this file reached the hard way (`mbarrier.init` on a live barrier) |
+| a proxy fence also when a tile is read by threads and then refilled by TMA | one was missing in the dQ program (the borrowed stage of the forward output); added |
+| persistent CTAs, one per SM, each a contiguous strip of items, the next item staged under the current one | not adopted: the attempt with a shared counter was slower (above); theirs keeps a strip inside one head |
+| registers by warp group with `setmaxnreg` (a CTA has 65536; 48 for the issuing group, up to 248 for the softmax group) | not adopted: needs the roles as separate code regions; over-claiming hangs without an error, as it did here |
+| each compute warp stores its own 32 rows by TMA, the wait deferred into the next item | not adopted |
+| a third warp group for the correction work: built, 20% slower, reverted (the softmax warps are bound by issue slots, and extra warps take slots on every sub-partition) | the reason not to retry separate reduce warps |
+| two CTAs per SM: built, 25% slower, reverted | - |
+| a static scheduler and CLC work stealing, selectable per call (their FA4 ledger: CLC wins 2 to 5% dense, loses 8% block-sparse) | measured on their exact-half kernel with these keep sets: CLC 1 to 4% slower, level when dense; the programs here stay static |
+
+The softmax phase. `exp2f` compiles to four instructions an element (a compare with -126,
+the argument halved and the result squared under it, the exponential): 256 of the 4576
+instructions of the single-pass program, for a guard that only serves results below
+2^-126. The forward kernels use the bare unit; so does this file now (`exp2_ftz`), and
+both variants are 4 to 6% faster with the same bits on every shape compared. Writing P as
+a bf16 code straight from the score, the way the fp8 forward writes its byte, was built
+two ways and is slower than that: with one multiply-add whose rounding lands on the code
+grid, a clamp and a shift, +6% at S = 4224, H = 24 and -2% at S = 8192, H = 8 against
+the guarded exponential; with float-to-int and a saturating 16-bit pack, +1 to 2%. The
+16-bit pack does not fuse with the conversions the way the 8-bit one does, dS needs P as
+a float anyway, and the code replaces the one exponential instruction one for one (4368
+and 4448 instructions against 4384). It would also change P by up to 6% an element and
+want a forward built on the same codes.
+
+Per item of the single-pass program (issuing thread and one compute thread, every chunk
+kept, S = 8192, H = 8): 2.7 us, of which the compute thread spends 0.60 in the softmax
+phase, 0.55 forming dS, 0.78 taking dQ out of TMEM and handing it to the reduce-adds and
+0.76 waiting; the issuer 1.0 issuing dv, dq and dk, 1.0 issuing the next scores and dP
+(the wait for the q tile included) and 0.7 waiting for the threads and the dO tile. At
+S = 4224, H = 24, density
+0.5 an item takes 3.7 us: the extra microsecond is the wait for the next q tile. Issuing
+dk before dq frees the q stage a matmul earlier and is worth 2 us a call; a third q stage
+would not fit the shared memory.
+
+The order of the dK/dV programs was checked again after these changes. Sections of 4 or
+8 heads with exact counts inside: no change (the sections that gained 9% before the
+loader had its own warp gain nothing now). Four weight classes first, sections of 2 to 8
+heads inside a class: within 3% of the global heaviest-first order, either way depending
+on the shape. Two classes only (kept or not): up to 27% slower. The global order stays.
+
+FA4's backward orders its tiles longest first inside sections of heads whose q, dO and dq
+accumulator fit a 50 MB L2 budget. Measured here with every chunk kept: interleaving all
+24 heads costs about 10% against sections of 2 to 4 heads (S = 4224 and 8192; nothing at
+S = 2048), so the global heaviest-first order of the dK/dV programs pays for its balance
+with locality. Heaviest first inside sections was up to 9% faster and up to 7% slower
+depending on how the heavy programs of a section fill the 148 SMs; not adopted until an
+order exists that keeps both.
+
+Where the error of a gradient comes from (the rounding points emulated in fp64, relative
+L2 against the exact gradient, dq / dk / dv):
+
+| | flat scores | sharp scores |
+| --- | --- | --- |
+| rounding the result to bf16 alone (the floor) | 1.7e-3 / 1.7e-3 / 1.7e-3 | 1.7e-3 / 1.7e-3 / 1.7e-3 |
+| as the kernels do it | 2.4e-3 / 2.3e-3 / 2.4e-3 | 7.8e-3 / 4.9e-3 / 2.1e-3 |
+| with the exact row term (the forward output in fp32) | 2.4e-3 / 2.3e-3 / 2.4e-3 | 3.1e-3 / 2.4e-3 / 2.1e-3 |
+| with P and G as two bf16 operands each (value + residual) | 1.7e-3 / 1.7e-3 / 1.7e-3 | 7.4e-3 / 4.7e-3 / 1.7e-3 |
+| both | 1.7e-3 / 1.7e-3 / 1.7e-3 | 1.7e-3 / 1.7e-3 / 1.7e-3 |
+
+So on flat scores the bf16 operands P and G cost exactly as much as the bf16 result, and
+on sharp scores the error is the row term `dO . O` taken from the bf16 forward output:
+`dP - delta` cancels there. The kernels already take an fp32 `delta`; the forward does not
+give its output in fp32. `kind::tf32` matmuls would do what the two-operand split does,
+but need fp32 operand tiles, and the tensor core truncates tf32 operands instead of
+rounding them (`docs/sm100/tf32_rounding_behavior.md` there).
 
 Tests: `tests/attnbwd/backends/test_pisa_cuda.py` (the `pisa_triton` suite, plus
 agreement with the Triton engine, tiny / unaligned / long sequences and the coupled
@@ -342,7 +488,8 @@ agreement with the Triton engine, tiny / unaligned / long sequences and the coup
 reference from no chunk kept to every chunk kept, `dk` / `dv` bit-identical to the
 two-pass kernels and `dq` within 1e-3 of them in every case, what is reproducible between
 runs, dead chunks and odd keep rows, the folded mode, an explicit row term and chunk
-sums, tiny / unaligned / long sequences, sharp regimes, the coupled
+sums, tiny / unaligned / long sequences (128 chunks exactly and more, the two ways the
+virtual dK/dV is formed), sharp regimes, the coupled
 `engine="cuda_single"`); and `test_pisa_cuda_fit.py`: small optimisation problems solved
 through both variants (`mean(o^2 + o)`, `mean(sin o)`, `mean(cos 2o + o^2/2)` minimised
 to their known optima, a pattern-matching problem only `dq` / `dk` can solve, and

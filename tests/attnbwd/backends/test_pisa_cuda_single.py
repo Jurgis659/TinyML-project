@@ -299,10 +299,11 @@ def test_tiny_and_unaligned_lengths(seq, keep, log_metrics):
         )
 
 
-@pytest.mark.parametrize(("seq", "ns"), [(16500, 6), (20000, 40)])
+@pytest.mark.parametrize(("seq", "ns"), [(16384, 6), (16500, 6), (20000, 40)])
 def test_long_sequence(seq, ns):
     """More than 128 chunks (two blocks of virtual tokens, more than 32 words of tile mask
-    would need 262144 rows; here 129 and 157 chunks) against the two-pass kernels."""
+    would need 262144 rows; here 129 and 157 chunks) against the two-pass kernels, and
+    exactly 128, the last length where the dq programs form the virtual dK/dV themselves."""
     q, k, v, dout = make_qkv(B, seq, 1, D, device="cuda")
     kept = _kept(f"ns{ns}", q, k, v, seq, heads=1)
     two, one = _both(q, k, v, dout, kept)

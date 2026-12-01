@@ -364,11 +364,13 @@ def test_tiny_and_unaligned_lengths(seq, order, log_metrics):
         )
 
 
-@pytest.mark.parametrize(("seq", "ns"), [(16500, 6), (20000, 40)])
+@pytest.mark.parametrize(("seq", "ns"), [(16384, 6), (16500, 6), (20000, 40)])
 def test_long_sequence_matches_triton(seq, ns, log_metrics):
     """More than 128 chunks: several virtual-token blocks per query tile and several chunk
-    blocks in the virtual dK/dV. No ``[S, S]`` reference at this size, so the forward state
-    is synthetic (a random ``out``, a flat ``lse``) and the Triton engine is the yardstick."""
+    blocks in the virtual dK/dV, which then has a kernel of its own; 16384 rows are exactly
+    128 chunks, the longest the dq programs still form it for. No ``[S, S]`` reference at
+    this size, so the forward state is synthetic (a random ``out``, a flat ``lse``) and the
+    Triton engine is the yardstick."""
     triton_backward, stats_from_kv = _triton()
     q, k, v, dout = make_qkv(1, seq, H, D, device="cuda")
     out = make_qkv(1, seq, H, D, device="cuda", seed=9)[0]

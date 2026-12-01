@@ -12,9 +12,14 @@
  *     K0  hb     bf16(h) (order 2); vbar = bf16(vc / L) when the caller passes omni's chunk sums
  *     K1  dq     one program per 128 query rows: the tile's kept chunks exactly, every other
  *                chunk as a virtual token; also the row term delta = dO . O, c_i, the per-row
- *                terms the later programs read, and the tile's part of dh
+ *                terms the later programs read, the tile's part of dh and, up to 128 chunks,
+ *                its part of the virtual tokens' dkc / dvbar (P and dS are in hand: two matmuls)
  *     K2  dh     bf16(taylor * sum of the parts), tiles in ascending order
- *     K3b dkcv   dkc / dvbar of 128 chunks as virtual tokens over a 512-row slice of queries
+ *     K3b dkcv   past 128 chunks only (more than one block of virtual tokens): dkc / dvbar of 128
+ *                chunks as virtual tokens over a 512-row slice of queries
+ *     K2C sum    dkc / dvbar = the sum of their parts (K1's or K3b's), in ascending order
+ *     K2B order  the dK / dV programs' chunks, the ones most query tiles keep first (it only decides which
+ *                program an SM takes next; no result depends on it)
  *     K3  dkdv   one program per KV chunk: exact dk / dv over the query tiles that keep it,
  *                then the scatter dkc / L + (v - vbar) dh^T, dvbar / L + (k - kc) dh
  *
@@ -41,13 +46,16 @@
  *     A1 += bf16(G) y1,   A2 += bf16(P) y2                                 (MMA, A from TMEM)
  *
  *     kernel   owner rows   x1, x2     visiting y1, y2        A1            A2
- *     K1       queries      q, dO      k, v  |  kc, vbar      dq            -
+ *     K1       queries      q, dO      k, v  |  kc, vbar      dq            -   (+ G^T q, P^T dO of the block)
  *     K3, K3F  chunk rows   k, v       q, dO                  dk            dv
  *     K3b      chunks       kc, vbar   q, dO                  dkc           dvbar
  *
- * Nine warps. Eight compute warps: thread = (TMEM lane, column half), 64 columns each. One
- * issuer warp: lane 0 issues every MMA (a tcgen05.mma occupies its issuing thread for about
- * as long as it runs, so the thread that issues cannot also compute), lane 1 issues TMA.
+ * Ten warps. Eight compute warps: thread = (TMEM lane, column half), 64 columns each. Two
+ * warps that only issue, one thread each: the MMAs (a tcgen05.mma occupies its issuing thread
+ * for about as long as it runs, so the thread that issues cannot also compute) and the TMA
+ * loads. They are in different warps on purpose: a warp runs one instruction stream at a
+ * time, so with both in one warp every TMA load waited behind the MMAs being issued and the
+ * next item's tiles came late (measured: 5 to 10% of the whole backward).
  * The roles meet only through mbarriers, in this order per item ``i`` (TC = tensor core):
  *
  *     TC      ...  SC(i+1) | A1(i) A2(i) | DP(i+1) | SC(i+2) ...
@@ -76,7 +84,7 @@
  * ---------
  * The assembler allots registers by the launch bound: 168 a thread up to 384 threads, 128
  * above. The compute loops need about 168; at 128 they spill and run a third slower, so no
- * program here has more than the nine warps.
+ * program here has more than twelve warps (it has ten).
  *
  * Build with an sm_100 family target (``--gpu-architecture=compute_100f --gpu-code=sm_100f``);
  * see ``scripts/build_pisa_cuda.sh``. The file is kept out of ``kernels/src`` because the
@@ -339,16 +347,17 @@ constexpr int kPanel    = kRows * 128; // one 64-column panel of a tile in share
 constexpr int kTile     = 2 * kPanel;
 constexpr int kFPanel   = kRows * 128;   // one 32-column panel of an fp32 [128, 128] tile in shared memory
 constexpr int kCompute  = 256;           // eight compute warps: thread = (row, column half)
-constexpr int kThreads  = kCompute + 32; // plus one warp that only issues (lane 0: MMA, lane 1: TMA)
+constexpr int kThreads  = kCompute + 64; // plus two warps that only issue: one the MMAs, one the TMA loads
 constexpr int kIssuer   = kCompute;
-constexpr int kLoader   = kCompute + 1;
+constexpr int kLoader   = kCompute + 32;
 constexpr int kTmemCols = 512;
 constexpr int kRedCols  = 32; // columns of dQ per reduce-add (single pass)
 // TMEM columns: raw scores; raw dP, which each thread overwrites with its packed P and G; two accumulators
 constexpr uint32_t T_SC = 0, T_DP = 128, T_A1 = 256, T_A2 = 384;
-constexpr int kMaxItems  = 2048 + 32;
-constexpr int kMaskWords = 64;
-constexpr float kLog2e   = 1.4426950408889634f;
+constexpr int kMaxItems       = 2048 + 32;
+constexpr int kMaskWords      = 64;
+constexpr int64_t kOrderLimit = int64_t(1) << 20; // mask words K2B will still walk (tens of microseconds)
+constexpr float kLog2e        = 1.4426950408889634f;
 #define PISA_NEG_INF __int_as_float(0xff800000)
 
 /** @brief Shared-memory operand descriptor, 128-byte swizzle. */
@@ -369,7 +378,7 @@ struct Params {
     CUtensorMap tout;            // [B, S, H, D] forward output (the row term)
     CUtensorMap tdq, tdk, tdv;   // [B, S, H, D] results
     CUtensorMap tdhp;            // fp32 [B*H, MT * D, D] parts of dh, box 128 rows x 32 columns
-    CUtensorMap tdkcp, tdvbp;    // fp32 [nsplit * B*H, N, D] parts of dkc / dvbar
+    CUtensorMap tdkcp, tdvbp;    // fp32 [nparts * B*H, N, D] parts of dkc / dvbar
     CUtensorMap tdqa, tdqr;      // single pass: fp32 [B*H, S, D] dQ accumulator, boxes of 128 and of 32 rows
     const uint8_t *q, *k, *v, *o, *dout;
     const float *lse;
@@ -380,9 +389,12 @@ struct Params {
     uint8_t *dq, *dk, *dv;
     float *cb, *cd, *cv, *dh_part; // [B*H, MT * 128] per-row terms, see K1
     uint32_t *dhb, *hb;
-    float *dkc_part, *dvb_part;
+    float *dkc_part, *dvb_part; // [nparts, B*H, N, D]: per query tile (K1, ``fold``) or per 512-row slice (K3b)
+    float *dkc_sum, *dvb_sum;   // [B*H, N, D]: the parts summed in ascending order (K2C)
     float *dqacc;
-    int32_t B, S, H, N, TQ, NS, MT, order2, nsplit, split, single;
+    uint32_t *tmask;      // [B*H, TQ, ceil(N / 32)]: per query tile the mask of its kept chunks (written by K1)
+    const uint32_t *perm; // [B*H * N]: the dK / dV programs' chunks, most kept first; null = grid order
+    int32_t B, S, H, N, TQ, NS, MT, order2, nsplit, split, single, fold;
     float scale2, out_scale, taylor;
 };
 
@@ -549,6 +561,14 @@ __device__ __forceinline__ void mma_km(uint32_t d, const uint8_t *a, const uint8
         mma_ss(d, smem_desc(ab + aoff, 16, 1024), smem_desc(bb + uint32_t(kk) * 2048, kPanel, 1024), id, acc || kk > 0);
     }
 }
+// D[M x 128] (+)= A * B over the first 16 ``ksteps`` of K: A K-major, B MN-major
+__device__ __forceinline__ void mma_km_n(uint32_t d, const uint8_t *a, const uint8_t *b, int ksteps, bool acc) {
+    const uint32_t ab = smem_u32(a), bb = smem_u32(b), id = idesc(128, 128, 0, 1);
+    for (int kk = 0; kk < ksteps; ++kk) {
+        const uint32_t aoff = uint32_t(kk >> 2) * kPanel + uint32_t(kk & 3) * 32;
+        mma_ss(d, smem_desc(ab + aoff, 16, 1024), smem_desc(bb + uint32_t(kk) * 2048, kPanel, 1024), id, acc || kk > 0);
+    }
+}
 // D[128 x 128] = A^T * B, both MN-major (rows are K), K = 128
 __device__ __forceinline__ void mma_mm(uint32_t d, const uint8_t *a, const uint8_t *b, bool acc) {
     const uint32_t ab = smem_u32(a), bb = smem_u32(b), id = idesc(128, 128, 1, 1);
@@ -581,6 +601,20 @@ __device__ __forceinline__ void mma_tk(uint32_t d, uint32_t a_base, const uint8_
 }
 
 /**
+ * @brief 2^x by the hardware unit alone (``ex2.approx.ftz``), as the forward kernels do it.
+ *
+ * ``exp2f`` compiles to the guarded form, four instructions an element: a compare with -126, the argument halved
+ * and the result squared under it, and the exponential. The guard only serves results below 2^-126, which are
+ * flushed to zero here and round to zero as an operand anyway: the gradients are the same bits, and the two
+ * softmax phases are a twentieth of the whole backward shorter.
+ */
+__device__ __forceinline__ float exp2_ftz(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+/**
  * @brief Phase A of an item, on this thread's 64 columns ``[64 g, 64 g + 64)``: the raw scores -> registers,
  * then ``P = exp2(SC * scale2 + rowb + colb[c])`` (in place). Returns the thread's sum of P.
  *
@@ -608,7 +642,7 @@ __device__ __forceinline__ float phase_a(uint32_t *s,
     if (plain) {
 #pragma unroll
         for (int i = 0; i < 64; ++i) {
-            s[i] = __float_as_uint(exp2f(fmaf(as_f(s[i]), scale2, rowb)));
+            s[i] = __float_as_uint(exp2_ftz(fmaf(as_f(s[i]), scale2, rowb)));
         }
         return psum;
     }
@@ -617,7 +651,7 @@ __device__ __forceinline__ float phase_a(uint32_t *s,
         if (cc < n32) {
 #pragma unroll
             for (int i = 0; i < 32; ++i) {
-                const float pv = exp2f(fmaf(as_f(s[32 * cc + i]), scale2, rowb + colb[64 * g + 32 * cc + i]));
+                const float pv = exp2_ftz(fmaf(as_f(s[32 * cc + i]), scale2, rowb + colb[64 * g + 32 * cc + i]));
                 s[32 * cc + i] = __float_as_uint(pv);
                 psum += pv;
             }
@@ -680,10 +714,10 @@ __device__ __forceinline__ void phase_a_f(uint32_t *s, uint32_t tm, int g, const
         for (int i = 0; i < 8; ++i) {
             const int a     = 32 * cc + 4 * i;
             const float4 cb = *reinterpret_cast<const float4 *>(colb + 64 * g + a);
-            const float p0  = exp2f(fmaf(as_f(s[a]), scale2, cb.x));
-            const float p1  = exp2f(fmaf(as_f(s[a + 1]), scale2, cb.y));
-            const float p2  = exp2f(fmaf(as_f(s[a + 2]), scale2, cb.z));
-            const float p3  = exp2f(fmaf(as_f(s[a + 3]), scale2, cb.w));
+            const float p0  = exp2_ftz(fmaf(as_f(s[a]), scale2, cb.x));
+            const float p1  = exp2_ftz(fmaf(as_f(s[a + 1]), scale2, cb.y));
+            const float p2  = exp2_ftz(fmaf(as_f(s[a + 2]), scale2, cb.z));
+            const float p3  = exp2_ftz(fmaf(as_f(s[a + 3]), scale2, cb.w));
             s[a]            = __float_as_uint(p0);
             s[a + 1]        = __float_as_uint(p1);
             s[a + 2]        = __float_as_uint(p2);
@@ -718,6 +752,58 @@ phase_b_f(const uint32_t *s, uint32_t tm, int g, int row, const float *cold, uin
             const uint32_t w2  = pack2(as_f(sp[4]) * (as_f(d[a + 4]) + c1.x), as_f(sp[5]) * (as_f(d[a + 5]) + c1.y));
             const uint32_t w3  = pack2(as_f(sp[6]) * (as_f(d[a + 6]) + c1.z), as_f(sp[7]) * (as_f(d[a + 7]) + c1.w));
             *reinterpret_cast<uint4 *>(sg + tile_off(row, 8 * g + 4 * cc + x)) = make_uint4(w0, w1, w2, w3);
+        }
+    }
+    fence_async_shared();
+}
+
+/**
+ * @brief Phase B of K1's block of virtual tokens when the program also forms their dkc / dvbar: raw dP ->
+ * registers, ``G = P * (DP + rowd + cold[c])``, and bf16(G) into the shared operand tile ``gt`` (row = TMEM
+ * lane), where the matmuls can read it either way round: K-major for dq, MN-major for dkc. Nothing goes back to
+ * TMEM, and 32 columns at a time keeps the live registers down.
+ */
+__device__ __forceinline__ void
+phase_b_t(const uint32_t *s, uint32_t tm, int g, int n32, int row, const float *cold, float rowd, uint8_t *gt) {
+#pragma unroll
+    for (int cc = 0; cc < 2; ++cc) {
+        if (cc < n32) {
+            uint32_t d[32];
+            tmem_ld32(d, tm + T_DP + 64 * g + 32 * cc);
+            tmem_wait_ld();
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                const int a        = 8 * x;
+                const uint32_t *sp = s + 32 * cc + a;
+                const float *cp    = cold + 64 * g + 32 * cc + a;
+                uint32_t wg[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    wg[i] = pack2(as_f(sp[2 * i]) * (as_f(d[a + 2 * i]) + (rowd + cp[2 * i])),
+                                  as_f(sp[2 * i + 1]) * (as_f(d[a + 2 * i + 1]) + (rowd + cp[2 * i + 1])));
+                }
+                *reinterpret_cast<uint4 *>(gt + tile_off(row, 8 * g + 4 * cc + x)) =
+                    make_uint4(wg[0], wg[1], wg[2], wg[3]);
+            }
+        }
+    }
+    fence_async_shared();
+}
+
+/** @brief The thread's row of bf16(P) (``s`` after phase A) into the shared operand tile ``pt``. */
+__device__ __forceinline__ void store_p(const uint32_t *s, int g, int n32, int row, uint8_t *pt) {
+#pragma unroll
+    for (int cc = 0; cc < 2; ++cc) {
+        if (cc < n32) {
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                const uint32_t *sp = s + 32 * cc + 8 * x;
+                *reinterpret_cast<uint4 *>(pt + tile_off(row, 8 * g + 4 * cc + x)) =
+                    make_uint4(pack2(as_f(sp[0]), as_f(sp[1])),
+                               pack2(as_f(sp[2]), as_f(sp[3])),
+                               pack2(as_f(sp[4]), as_f(sp[5])),
+                               pack2(as_f(sp[6]), as_f(sp[7])));
+            }
         }
     }
     fence_async_shared();
@@ -808,6 +894,9 @@ __global__ void __launch_bounds__(kThreads, 1) k1_dq(const __grid_constant__ Par
         }
     }
     __syncthreads();
+    if (p.perm != nullptr && (mt & 1) == 0 && tid < ((p.N + 31) >> 5)) { // for K2B: which chunks this tile keeps
+        p.tmask[(int64_t(bh) * p.TQ + tile) * ((p.N + 31) >> 5) + tid] = sm.mask[tid];
+    }
 
     // items: the tile's kept chunks ascending (exact), then blocks of 128 chunks as virtual tokens (bit 15)
     if (tid == kIssuer) {
@@ -826,10 +915,16 @@ __global__ void __launch_bounds__(kThreads, 1) k1_dq(const __grid_constant__ Par
     }
     __syncthreads();
     const int n_items = sm.n_items;
-    auto is_virtual   = [&](int i) { return (sm.items[i] & 0x8000) != 0; };
-    auto first_row    = [&](int i) { return int(sm.items[i] & 0x7fff) * kRows; }; // KV row, or chunk for a block
-    auto ncols_of     = [&](int i) { return is_virtual(i) ? ((min(kRows, p.N - first_row(i)) + 31) & ~31) : kRows; };
-    auto issue_y1     = [&](int i, int st) {
+    // ``fold``: the one block of virtual tokens is the last item, and this program also forms its part of their
+    // dkc = G^T q and dvbar = P^T dO. Those matmuls need G and P transposed, so the threads leave them in the two
+    // stages of the second visiting operand: the item's own (vbar, which its dP has read) and the other one.
+    const bool fold = p.fold != 0;
+    const int fs    = n_items & 1; // the stage the last item is not in
+    uint8_t *gt = sm.y2[fs], *pt = sm.y2[fs ^ 1];
+    auto is_virtual = [&](int i) { return (sm.items[i] & 0x8000) != 0; };
+    auto first_row  = [&](int i) { return int(sm.items[i] & 0x7fff) * kRows; }; // KV row, or chunk for a block
+    auto ncols_of   = [&](int i) { return is_virtual(i) ? ((min(kRows, p.N - first_row(i)) + 31) & ~31) : kRows; };
+    auto issue_y1   = [&](int i, int st) {
         if (is_virtual(i)) {
             tma_tile_3d(&p.tkc, sm.y1[st], &sm.tbar_y1[st], first_row(i), bh);
         } else {
@@ -914,6 +1009,9 @@ __global__ void __launch_bounds__(kThreads, 1) k1_dq(const __grid_constant__ Par
     if (comp) {
         sm.part[1][g][row] = cpart;
     }
+    // the threads read the forward output out of stage 1 themselves, and TMA fills that stage again next: a
+    // read through one proxy followed by a write through the other needs the fence too
+    fence_async_shared();
     __syncthreads(); // every thread holds R before the first scores overwrite it; stage 1 is free again
     float delta = 0.f, cval = 0.f, rowb = PISA_NEG_INF, gsum = 0.f;
     if (comp) {
@@ -939,8 +1037,12 @@ __global__ void __launch_bounds__(kThreads, 1) k1_dq(const __grid_constant__ Par
                 mma_kk(tm + T_SC, sm.x1, sm.y1[st ^ 1], ncols_of(i + 1), false);
                 mma_commit(&sm.bar_sc);
             }
-            mbar_wait(&sm.bar_st, st); // the packed dS of item i is in TMEM
-            mma_pk(tm + T_A1, tm, 1, sm.y1[st], ncols_of(i) / 16, i > 0);
+            mbar_wait(&sm.bar_st, st); // dS of item i is in TMEM, packed (the folded block: in its shared tile)
+            if (fold && !more) {
+                mma_km_n(tm + T_A1, gt, sm.y1[st], ncols_of(i) / 16, i > 0);
+            } else {
+                mma_pk(tm + T_A1, tm, 1, sm.y1[st], ncols_of(i) / 16, i > 0);
+            }
             mma_commit(&sm.bar_a1);
             if (more) {
                 mbar_wait(&sm.tbar_y2[st ^ 1], ((i + 1) >> 1) & 1);
@@ -959,7 +1061,8 @@ __global__ void __launch_bounds__(kThreads, 1) k1_dq(const __grid_constant__ Par
             issue_y2(i + 2, i & 1);
         }
     } else if (comp) {
-        for (int i = 0; i < n_items; ++i) {
+        const int n_loop = fold ? n_items - 1 : n_items; // the folded block comes after the loop
+        for (int i = 0; i < n_loop; ++i) {
             const int st     = i & 1;
             const int n32    = max(0, min(2, (ncols_of(i) - 64 * g + 31) >> 5));
             const bool plain = !is_virtual(i) && first_row(i) + kRows <= p.S; // a full kept chunk: no column terms
@@ -977,6 +1080,18 @@ __global__ void __launch_bounds__(kThreads, 1) k1_dq(const __grid_constant__ Par
             mbar_arrive(&sm.bar_st);
             mbar_wait(&sm.bar_st, st);
         }
+        if (fold) { // the block of virtual tokens
+            const int st  = (n_items - 1) & 1;
+            const int n32 = max(0, min(2, (ncols_of(n_items - 1) - 64 * g + 31) >> 5));
+            mbar_wait(&sm.bar_sc, st);
+            uint32_t s[64];
+            gsum += phase_a(s, tm, g, n32, false, sm.colb[st], rowb, p.scale2, &sm.bar_ld);
+            mbar_wait(&sm.bar_dp, st);
+            phase_b_t(s, tm, g, n32, row, sm.cold[st], cval - delta, gt);
+            mbar_arrive(&sm.bar_st); // dq may go ahead; P is not read before the epilogue
+            store_p(s, g, n32, row, pt);
+            mbar_wait(&sm.bar_st, st);
+        }
     }
     mbar_wait(&sm.bar_a1, (n_items - 1) & 1);
     __syncthreads();
@@ -986,6 +1101,13 @@ __global__ void __launch_bounds__(kThreads, 1) k1_dq(const __grid_constant__ Par
         sm.part[0][g][row] = gsum;
     }
     __syncthreads();
+    if (fold && tid == kIssuer) {
+        // while the compute threads stage dq: onto the raw score and dP columns, which nothing reads any more.
+        // An MMA holds its issuing thread about as long as it runs, so they are not issued any earlier.
+        mma_mm(tm + T_SC, gt, sm.x1, false); // G^T q
+        mma_mm(tm + T_DP, pt, sm.x2, false); // P^T dO
+        mma_commit(&sm.bar_x);
+    }
     float gamma = 0.f;
     if (comp) {
         gamma          = sm.part[0][0][row] + sm.part[0][1][row];
@@ -1057,6 +1179,35 @@ __global__ void __launch_bounds__(kThreads, 1) k1_dq(const __grid_constant__ Par
             tma_store_4d(&p.tdq, sm.y1[0], 0, hh, m0, b);
             tma_store_4d(&p.tdq, sm.y1[0] + kPanel, 64, hh, m0, b);
         }
+        if (fold) {
+            bulk_commit(); // a group of its own: y1 is staged again below, once this one has read it
+        }
+    }
+    // ``fold``: the parts of dkc and dvbar are in TMEM by now, lane = chunk, so only the warps that have a chunk
+    // stage anything (rows past the last chunk are dropped by the store). dkc leaves through y2, whose tiles the
+    // two matmuls have read; dvbar through the owner tiles, once dh has read them; dh then goes through y1.
+    const bool live     = fold && comp && 32 * (warp & 3) < p.N;
+    const uint32_t t_dh = fold ? tm + T_A1 : tm; // the dq accumulator has been read; the score columns hold dkc
+    uint8_t *dh_stage   = fold ? sm.y1[0] : sm.y2[0];
+    if (fold) {
+        mbar_wait(&sm.bar_x, ph_x);
+        ph_x ^= 1;
+    }
+    if (live) {
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc) {
+            uint32_t a[32];
+            tmem_ld32(a, tm + T_SC + 64 * g + 32 * cc);
+            tmem_wait_ld();
+#pragma unroll
+            for (int x = 0; x < 8; ++x) { // fp32 [128, 128] over both stages
+                *reinterpret_cast<float4 *>(sm.y2[0] + ftile_off(row, 2 * g + cc, x)) =
+                    make_float4(as_f(a[4 * x]) * p.out_scale,
+                                as_f(a[4 * x + 1]) * p.out_scale,
+                                as_f(a[4 * x + 2]) * p.out_scale,
+                                as_f(a[4 * x + 3]) * p.out_scale);
+            }
+        }
     }
     if (p.order2) {
         if (comp) {
@@ -1074,7 +1225,14 @@ __global__ void __launch_bounds__(kThreads, 1) k1_dq(const __grid_constant__ Par
         fence_async_shared();
         __syncthreads();
         if (tid == kIssuer) {
-            mma_mm(tm, sm.x1, sm.x2, false);
+            mma_mm(t_dh, sm.x1, sm.x2, false);
+            if (fold) {
+                bulk_wait_read(); // dq has left y1 before the threads stage dh there
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    tma_store_3d(&p.tdkcp, sm.y2[0] + s * kFPanel, 32 * s, 0, mt * p.B * p.H + bh);
+                }
+            }
             mma_commit(&sm.bar_x);
         }
         mbar_wait(&sm.bar_x, ph_x);
@@ -1084,21 +1242,47 @@ __global__ void __launch_bounds__(kThreads, 1) k1_dq(const __grid_constant__ Par
             for (int cc = 0; cc < 2; ++cc) {
                 const int c0 = 64 * g + 32 * cc;
                 uint32_t a[32];
-                tmem_ld32(a, tm + c0);
+                tmem_ld32(a, t_dh + c0);
                 tmem_wait_ld();
 #pragma unroll
                 for (int x = 0; x < 8; ++x) { // fp32 [128, 128] over both stages
-                    *reinterpret_cast<uint4 *>(sm.y2[0] + ftile_off(row, 2 * g + cc, x)) =
+                    *reinterpret_cast<uint4 *>(dh_stage + ftile_off(row, 2 * g + cc, x)) =
                         make_uint4(a[4 * x], a[4 * x + 1], a[4 * x + 2], a[4 * x + 3]);
                 }
             }
         }
+    }
+    if (live) {
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc) {
+            uint32_t a[32];
+            tmem_ld32(a, tm + T_DP + 64 * g + 32 * cc);
+            tmem_wait_ld();
+#pragma unroll
+            for (int x = 0; x < 8; ++x) { // fp32 [128, 128] over x1 and x2
+                *reinterpret_cast<uint4 *>(sm.x1 + ftile_off(row, 2 * g + cc, x)) =
+                    make_uint4(a[4 * x], a[4 * x + 1], a[4 * x + 2], a[4 * x + 3]);
+            }
+        }
+    }
+    if (p.order2 || fold) {
         fence_async_shared();
         __syncthreads();
         if (tid == kIssuer) {
+            if (p.order2) {
 #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                tma_store_3d(&p.tdhp, sm.y2[0] + s * kFPanel, 32 * s, mt * kD, bh);
+                for (int s = 0; s < 4; ++s) {
+                    tma_store_3d(&p.tdhp, dh_stage + s * kFPanel, 32 * s, mt * kD, bh);
+                }
+            }
+            if (fold) {
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    if (!p.order2) {
+                        tma_store_3d(&p.tdkcp, sm.y2[0] + s * kFPanel, 32 * s, 0, mt * p.B * p.H + bh);
+                    }
+                    tma_store_3d(&p.tdvbp, sm.x1 + s * kFPanel, 32 * s, 0, mt * p.B * p.H + bh);
+                }
             }
         }
     }
@@ -1129,6 +1313,99 @@ __global__ void k2_dh(const float *part, uint32_t *dhb, int64_t pairs, int mt_co
         s1 += val.y;
     }
     dhb[idx] = pack2(s0 * taylor, s1 * taylor);
+}
+
+// ------------------------------------------------------------------ K2C: dkc / dvbar from their parts
+
+constexpr int kSumAhead = 16; // parts a thread has in flight at a time
+
+/**
+ * @brief ``dkc = sum of its parts`` and the same for ``dvbar``, parts in ascending order; four values a thread.
+ *
+ * The time is the latency of a load times the number of parts a thread reads one after the other, so a thread
+ * issues ``kSumAhead`` loads of each array before it adds any of them.
+ */
+__global__ void
+k2c_sum(const float4 *kpart, const float4 *vpart, float4 *ksum, float4 *vsum, int64_t quads, int n_parts) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= quads) {
+        return;
+    }
+    float4 a = make_float4(0.f, 0.f, 0.f, 0.f), c = a;
+    for (int p0 = 0; p0 < n_parts; p0 += kSumAhead) {
+        float4 x[kSumAhead], y[kSumAhead];
+#pragma unroll
+        for (int u = 0; u < kSumAhead; ++u) {
+            const int64_t at = int64_t(min(p0 + u, n_parts - 1)) * quads + idx;
+            x[u]             = __ldg(kpart + at);
+            y[u]             = __ldg(vpart + at);
+        }
+#pragma unroll
+        for (int u = 0; u < kSumAhead; ++u) {
+            if (p0 + u < n_parts) {
+                a.x += x[u].x;
+                a.y += x[u].y;
+                a.z += x[u].z;
+                a.w += x[u].w;
+                c.x += y[u].x;
+                c.y += y[u].y;
+                c.z += y[u].z;
+                c.w += y[u].w;
+            }
+        }
+    }
+    ksum[idx] = a;
+    vsum[idx] = c;
+}
+
+// ------------------------------------------------------------------ K2B: order of the dK / dV programs
+
+/**
+ * @brief ``perm``: every (head, chunk) as ``bh * N + j``, the chunks kept by the most query tiles first.
+ *
+ * A dK / dV program walks every tile that keeps its chunk, so its length is the number of those tiles, from none
+ * to all of them, and the SMs take the programs in grid order as they come free. In grid order a long program
+ * that starts late decides when the kernel ends while other SMs idle; longest first, the short ones fill the
+ * gaps (up to 30% off that kernel on the production gate's keep sets). One block: the count per chunk from the
+ * tiles' masks, a histogram of the counts in shared memory, then a counting sort. The order inside one count is
+ * whatever the atomics give; no result depends on the order.
+ */
+__global__ void k2b_order(const uint32_t *tmask, uint32_t *cnt, uint32_t *perm, int heads, int n_chunks, int n_tiles) {
+    extern __shared__ uint32_t sh[]; // [n_tiles + 1] histogram, then [n_tiles + 1] cursors
+    uint32_t *hist = sh, *cursor = sh + n_tiles + 1;
+    const int tid = threadIdx.x, nt = blockDim.x;
+    const int n = heads * n_chunks, words = (n_chunks + 31) >> 5;
+    for (int c = tid; c <= n_tiles; c += nt) {
+        hist[c] = 0u;
+    }
+    for (int i = tid; i < n; i += nt) {
+        cnt[i] = 0u;
+    }
+    __syncthreads();
+    for (int e = tid; e < heads * n_tiles * words; e += nt) { // one word of one tile's mask
+        const int bh = e / (n_tiles * words), w = e % words;
+        uint32_t bits = tmask[e];
+        while (bits) {
+            atomicAdd(&cnt[bh * n_chunks + w * 32 + __ffs(int(bits)) - 1], 1u);
+            bits &= bits - 1;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < n; i += nt) {
+        atomicAdd(&hist[cnt[i]], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t run = 0;
+        for (int c = n_tiles; c >= 0; --c) {
+            cursor[c] = run;
+            run += hist[c];
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < n; i += nt) {
+        perm[atomicAdd(&cursor[cnt[i]], 1u)] = uint32_t(i);
+    }
 }
 
 // ------------------------------------------------------------------ K3b: virtual-token dK / dV
@@ -1309,7 +1586,9 @@ __global__ void __launch_bounds__(kThreads, 1) k3_dkdv(const __grid_constant__ P
     const int tid = threadIdx.x, warp = tid >> 5;
     const bool comp = tid < kCompute; // compute thread: one TMEM row, 64 columns
     const int row = tid & 127, g = (tid >> 7) & 1;
-    const int j = blockIdx.x, bh = blockIdx.y;
+    const int lin = blockIdx.x + p.N * blockIdx.y;   // the SMs take the programs in this order
+    const int own = p.perm ? int(p.perm[lin]) : lin; // most kept chunks first (K2B)
+    const int j = own % p.N, bh = own / p.N;
     const int b = bh / p.H, hh = bh % p.H;
     const int nk    = min(kRows, p.S - j * kRows);
     const bool vrow = comp && row < nk;
@@ -1350,18 +1629,12 @@ __global__ void __launch_bounds__(kThreads, 1) k3_dkdv(const __grid_constant__ P
                 atomicOr(&sm.mask[t >> 5], 1u << (t & 31));
             }
         }
-        // the chunk's scatter vectors: dkc_j / L, dvbar_j / L (partials in split order), kc_j, vbar_j
+        // the chunk's scatter vectors: dkc_j / L, dvbar_j / L, kc_j, vbar_j
         if (tid < kD) {
-            float a = 0.f, c = 0.f;
-            for (int sp = 0; sp < p.nsplit; ++sp) {
-                const int64_t off = ((int64_t(sp) * p.B * p.H + bh) * p.N + j) * kD + tid;
-                a += p.dkc_part[off];
-                c += p.dvb_part[off];
-            }
-            const float inv_l = 1.f / float(nk);
-            sm.vec[0][tid]    = a * inv_l;
-            sm.vec[1][tid]    = c * inv_l;
             const int64_t co  = (int64_t(bh) * p.N + j) * kD + tid;
+            const float inv_l = 1.f / float(nk);
+            sm.vec[0][tid]    = p.dkc_sum[co] * inv_l;
+            sm.vec[1][tid]    = p.dvb_sum[co] * inv_l;
             sm.vec[2][tid]    = bf_lo(uint32_t(reinterpret_cast<const uint16_t *>(p.kc)[co]));
             sm.vec[3][tid]    = bf_lo(uint32_t(reinterpret_cast<const uint16_t *>(p.vbar)[co]));
         }
@@ -1571,14 +1844,14 @@ __global__ void __launch_bounds__(kThreads, 1) k3_dkdv(const __grid_constant__ P
  * columns at a time. Programs that keep the same query tile add in whatever order they get there, so ``dq`` is
  * not bit-reproducible; ``dk`` and ``dv`` never leave the program and are.
  *
- * The same nine warps as the other programs. Separate reduce warps (as FA4 has) would bring the program to 416
- * threads or more, the assembler then allots 128 registers a thread instead of 168 and the compute loop spills:
- * measured on K3, that alone costs 32%.
+ * The same ten warps as the other programs. Separate reduce warps (FA4 has four, one per 32 TMEM lanes) would
+ * bring the program to 448 threads, the assembler then allots 128 registers a thread instead of 168 and the
+ * compute loop spills: measured on K3, that alone costs 32%.
  *
  * The compute threads put the packed P back over the raw scores as soon as the softmax is done, so the tensor
  * core is busy through both halves of an item. Its order, from the moment dS(i-1) is written:
  *
- *     dq(i-1) dk(i-1) | DP(i) | dv(i) | SC(i+1)
+ *     dk(i-1) dq(i-1) | DP(i) | dv(i) | SC(i+1)
  *
  * DP(i) waits for the compute threads to take dQ(i-1) off the dP columns, dv(i) for the packed P(i), SC(i+1)
  * follows dv(i) onto the score columns. dS has one stage: DP(i) completes after dq(i-1) and dk(i-1), and the
@@ -1590,7 +1863,9 @@ __global__ void __launch_bounds__(kThreads, 1) k3f_dkdv(const __grid_constant__ 
     const int tid = threadIdx.x, warp = tid >> 5;
     const bool comp = tid < kCompute; // compute thread: one TMEM row, 64 columns
     const int row = tid & 127, g = (tid >> 7) & 1;
-    const int j = blockIdx.x, bh = blockIdx.y;
+    const int lin = blockIdx.x + p.N * blockIdx.y;   // the SMs take the programs in this order
+    const int own = p.perm ? int(p.perm[lin]) : lin; // most kept chunks first (K2B)
+    const int j = own % p.N, bh = own / p.N;
     const int b = bh / p.H, hh = bh % p.H;
     const int nk = min(kRows, p.S - j * kRows);
 
@@ -1632,21 +1907,16 @@ __global__ void __launch_bounds__(kThreads, 1) k3f_dkdv(const __grid_constant__ 
             }
         }
     }
-    // the chunk's scatter vectors for column tid: dkc_j / L, dvbar_j / L (partials in split order), kc_j, vbar_j.
+    // the chunk's scatter vectors for column tid: dkc_j / L, dvbar_j / L, kc_j, vbar_j.
     // They stay in registers until the epilogue.
     float sv_dkc = 0.f, sv_dvb = 0.f, sv_kc = 0.f, sv_vb = 0.f;
     if (tid < kD) {
-        for (int sp = 0; sp < p.nsplit; ++sp) {
-            const int64_t off = ((int64_t(sp) * p.B * p.H + bh) * p.N + j) * kD + tid;
-            sv_dkc += p.dkc_part[off];
-            sv_dvb += p.dvb_part[off];
-        }
+        const int64_t co  = (int64_t(bh) * p.N + j) * kD + tid;
         const float inv_l = 1.f / float(nk);
-        sv_dkc *= inv_l;
-        sv_dvb *= inv_l;
-        const int64_t co = (int64_t(bh) * p.N + j) * kD + tid;
-        sv_kc            = bf_lo(uint32_t(reinterpret_cast<const uint16_t *>(p.kc)[co]));
-        sv_vb            = bf_lo(uint32_t(reinterpret_cast<const uint16_t *>(p.vbar)[co]));
+        sv_dkc            = p.dkc_sum[co] * inv_l;
+        sv_dvb            = p.dvb_sum[co] * inv_l;
+        sv_kc             = bf_lo(uint32_t(reinterpret_cast<const uint16_t *>(p.kc)[co]));
+        sv_vb             = bf_lo(uint32_t(reinterpret_cast<const uint16_t *>(p.vbar)[co]));
     }
     __syncthreads();
 
@@ -1710,11 +1980,11 @@ __global__ void __launch_bounds__(kThreads, 1) k3f_dkdv(const __grid_constant__ 
                     mma_kk(tm + T_SC, sm.x1, sm.y1[st ^ 1], kRows, false);
                     mma_commit(&sm.bar_sc);
                 }
-                mbar_wait(&sm.bar_st, st);              // dS of item i is in shared memory
+                mbar_wait(&sm.bar_st, st);                  // dS of item i is in shared memory
+                mma_km(tm + T_A1, sm.sg, sm.y1[st], i > 0); // dk += dS q: first, it frees the q stage for the next load
+                mma_commit(&sm.bar_a1);
                 mma_mm(tm + T_DP, sm.sg, sm.x1, false); // dq_i = dS^T k, over the raw dP
                 mma_commit(&sm.bar_dq);
-                mma_km(tm + T_A1, sm.sg, sm.y1[st], i > 0); // dk += dS q
-                mma_commit(&sm.bar_a1);
                 if (more) {
                     mbar_wait(&sm.bar_dr, st); // dQ(i) has left TMEM
                     mbar_wait(&sm.tbar_y2, (i + 1) & 1);
@@ -1919,8 +2189,10 @@ __global__ void k4_dq(const float *acc, uint4 *dq, int64_t groups, int seq, int 
 // ------------------------------------------------------------------ host
 
 struct Layout {
-    int64_t n_chunks, n_tiles, mt, nsplit, split;
-    uint64_t off_cb, off_cd, off_cv, off_dh_part, off_dhb, off_hb, off_dkc, off_dvb, off_vbar, off_dqacc, total;
+    int64_t n_chunks, n_tiles, mt, nsplit, split, nparts;
+    bool fold;
+    uint64_t off_cb, off_cd, off_cv, off_dh_part, off_dhb, off_hb, off_dkc, off_dvb, off_vbar, off_dqacc, off_tmask,
+        off_cnt, off_perm, off_dkc_sum, off_dvb_sum, total;
 };
 
 Layout make_layout(int64_t B, int64_t S, int64_t H, int order, bool single) {
@@ -1930,6 +2202,8 @@ Layout make_layout(int64_t B, int64_t S, int64_t H, int order, bool single) {
     L.mt              = L.n_chunks;
     L.split           = 4; // 512 query rows per virtual-token program
     L.nsplit          = (L.mt + L.split - 1) / L.split;
+    L.fold            = L.n_chunks <= kRows; // one block of virtual tokens: K1 forms their dkc / dvbar itself
+    L.nparts          = L.fold ? L.mt : L.nsplit;
     const uint64_t BH = uint64_t(B) * H;
     auto take         = [&](uint64_t bytes) {
         const uint64_t at = L.total;
@@ -1942,10 +2216,15 @@ Layout make_layout(int64_t B, int64_t S, int64_t H, int order, bool single) {
     L.off_dh_part = take(order >= 2 ? BH * L.mt * kD * kD * 4 : 0);
     L.off_dhb     = take(order >= 2 ? BH * kD * kD * 2 : 0);
     L.off_hb      = take(order >= 2 ? BH * kD * kD * 2 : 0);
-    L.off_dkc     = take(uint64_t(L.nsplit) * BH * L.n_chunks * kD * 4);
-    L.off_dvb     = take(uint64_t(L.nsplit) * BH * L.n_chunks * kD * 4);
+    L.off_dkc     = take(uint64_t(L.nparts) * BH * L.n_chunks * kD * 4);
+    L.off_dvb     = take(uint64_t(L.nparts) * BH * L.n_chunks * kD * 4);
     L.off_vbar    = take(BH * L.n_chunks * kD * 2);
     L.off_dqacc   = take(single ? BH * S * kD * 4 : 0);
+    L.off_tmask   = take(BH * L.n_tiles * ((L.n_chunks + 31) / 32) * 4);
+    L.off_cnt     = take(BH * L.n_chunks * 4);
+    L.off_perm    = take(BH * L.n_chunks * 4);
+    L.off_dkc_sum = take(BH * L.n_chunks * kD * 4);
+    L.off_dvb_sum = take(BH * L.n_chunks * kD * 4);
     return L;
 }
 
@@ -2065,35 +2344,42 @@ extern "C" int nunchux_attnbwd_pisa_cuda_bwd(const NunchuxPisaBwdArgs *a, char *
     p.kept = a->kept;
     p.kc   = static_cast<const uint8_t *>(a->kc);
     // omni hands over the chunk SUM of v: the mean the kernels use is made in the workspace
-    p.vbar      = a->vbar_is_sum ? ws + L.off_vbar : static_cast<const uint8_t *>(a->vbar);
-    p.h         = a->h;
-    p.delta_in  = a->delta;
-    p.dq        = static_cast<uint8_t *>(a->dq);
-    p.dk        = static_cast<uint8_t *>(a->dk);
-    p.dv        = static_cast<uint8_t *>(a->dv);
-    p.cb        = reinterpret_cast<float *>(ws + L.off_cb);
-    p.cd        = reinterpret_cast<float *>(ws + L.off_cd);
-    p.cv        = reinterpret_cast<float *>(ws + L.off_cv);
-    p.dh_part   = reinterpret_cast<float *>(ws + L.off_dh_part);
-    p.dhb       = reinterpret_cast<uint32_t *>(ws + L.off_dhb);
-    p.hb        = reinterpret_cast<uint32_t *>(ws + L.off_hb);
-    p.dkc_part  = reinterpret_cast<float *>(ws + L.off_dkc);
-    p.dvb_part  = reinterpret_cast<float *>(ws + L.off_dvb);
-    p.dqacc     = reinterpret_cast<float *>(ws + L.off_dqacc);
-    p.single    = single;
-    p.B         = a->B;
-    p.S         = a->S;
-    p.H         = a->H;
-    p.N         = int(L.n_chunks);
-    p.TQ        = int(L.n_tiles);
-    p.NS        = a->NS;
-    p.MT        = int(L.mt);
-    p.order2    = a->order >= 2;
-    p.nsplit    = int(L.nsplit);
-    p.split     = int(L.split);
-    p.scale2    = a->qk_scale_log2;
-    p.out_scale = a->out_scale;
-    p.taylor    = a->taylor;
+    p.vbar     = a->vbar_is_sum ? ws + L.off_vbar : static_cast<const uint8_t *>(a->vbar);
+    p.h        = a->h;
+    p.delta_in = a->delta;
+    p.dq       = static_cast<uint8_t *>(a->dq);
+    p.dk       = static_cast<uint8_t *>(a->dk);
+    p.dv       = static_cast<uint8_t *>(a->dv);
+    p.cb       = reinterpret_cast<float *>(ws + L.off_cb);
+    p.cd       = reinterpret_cast<float *>(ws + L.off_cd);
+    p.cv       = reinterpret_cast<float *>(ws + L.off_cv);
+    p.dh_part  = reinterpret_cast<float *>(ws + L.off_dh_part);
+    p.dhb      = reinterpret_cast<uint32_t *>(ws + L.off_dhb);
+    p.hb       = reinterpret_cast<uint32_t *>(ws + L.off_hb);
+    p.dkc_part = reinterpret_cast<float *>(ws + L.off_dkc);
+    p.dvb_part = reinterpret_cast<float *>(ws + L.off_dvb);
+    p.dkc_sum  = reinterpret_cast<float *>(ws + L.off_dkc_sum);
+    p.dvb_sum  = reinterpret_cast<float *>(ws + L.off_dvb_sum);
+    p.dqacc    = reinterpret_cast<float *>(ws + L.off_dqacc);
+    // the dK / dV programs in the order K2B finds, unless counting would cost more than it saves
+    const bool ordered = int64_t(a->B) * a->H * L.n_tiles * ((L.n_chunks + 31) / 32) <= kOrderLimit;
+    p.tmask            = reinterpret_cast<uint32_t *>(ws + L.off_tmask);
+    p.perm             = ordered ? reinterpret_cast<const uint32_t *>(ws + L.off_perm) : nullptr;
+    p.single           = single;
+    p.fold             = L.fold;
+    p.B                = a->B;
+    p.S                = a->S;
+    p.H                = a->H;
+    p.N                = int(L.n_chunks);
+    p.TQ               = int(L.n_tiles);
+    p.NS               = a->NS;
+    p.MT               = int(L.mt);
+    p.order2           = a->order >= 2;
+    p.nsplit           = int(L.nsplit);
+    p.split            = int(L.split);
+    p.scale2           = a->qk_scale_log2;
+    p.out_scale        = a->out_scale;
+    p.taylor           = a->taylor;
 
     const uint64_t BH = uint64_t(a->B) * uint64_t(a->H);
     {
@@ -2117,8 +2403,16 @@ extern "C" int nunchux_attnbwd_pisa_cuda_bwd(const NunchuxPisaBwdArgs *a, char *
             const uint64_t sf[2] = {uint64_t(kD) * 4, rows * kD * 4};
             return encode_map(m, ptr, 3, df, sf, bf, true, true);
         };
-        ok = ok && fmap(&p.tdkcp, p.dkc_part, uint64_t(L.n_chunks), uint64_t(L.nsplit) * BH) &&
-             fmap(&p.tdvbp, p.dvb_part, uint64_t(L.n_chunks), uint64_t(L.nsplit) * BH);
+        {
+            // the parts of dkc / dvbar: a box no taller than the chunks need (the staged rows are 128 bytes apart
+            // from the top of a panel, so a shorter box reads the same layout)
+            const uint32_t rows  = uint32_t(std::min<int64_t>(kRows, (L.n_chunks + 31) / 32 * 32));
+            const uint32_t bp[3] = {32, rows, 1};
+            const uint64_t dp[3] = {kD, uint64_t(L.n_chunks), uint64_t(L.nparts) * BH};
+            const uint64_t sp[2] = {uint64_t(kD) * 4, uint64_t(L.n_chunks) * kD * 4};
+            ok                   = ok && encode_map(&p.tdkcp, p.dkc_part, 3, dp, sp, bp, true, true) &&
+                                   encode_map(&p.tdvbp, p.dvb_part, 3, dp, sp, bp, true, true);
+        }
         if (ok && p.order2) {
             ok = encode_map(&p.thb, p.hb, 3, dm, smm, b3) && encode_map(&p.tdhb, p.dhb, 3, dm, smm, b3) &&
                  fmap(&p.tdhp, p.dh_part, uint64_t(L.mt) * kD, BH);
@@ -2155,9 +2449,26 @@ extern "C" int nunchux_attnbwd_pisa_cuda_bwd(const NunchuxPisaBwdArgs *a, char *
     if (p.order2) {
         k2_dh<<<unsigned((pairs + 255) / 256), 256, 0, stream>>>(p.dh_part, p.dhb, pairs, p.MT, p.taylor);
     }
-    {
+    if (ordered) {
+        k2b_order<<<1, 1024, size_t(2 * (L.n_tiles + 1)) * 4, stream>>>(p.tmask,
+                                                                        reinterpret_cast<uint32_t *>(ws + L.off_cnt),
+                                                                        reinterpret_cast<uint32_t *>(ws + L.off_perm),
+                                                                        int(BH),
+                                                                        int(L.n_chunks),
+                                                                        int(L.n_tiles));
+    }
+    if (!L.fold) {
         k3b_dkcv<<<dim3(unsigned((L.n_chunks + kRows - 1) / kRows), bh, unsigned(L.nsplit)), kThreads, smem, stream>>>(
             p);
+    }
+    {
+        const int64_t quads = int64_t(BH) * L.n_chunks * kD / 4;
+        k2c_sum<<<unsigned((quads + 255) / 256), 256, 0, stream>>>(reinterpret_cast<const float4 *>(p.dkc_part),
+                                                                   reinterpret_cast<const float4 *>(p.dvb_part),
+                                                                   reinterpret_cast<float4 *>(p.dkc_sum),
+                                                                   reinterpret_cast<float4 *>(p.dvb_sum),
+                                                                   quads,
+                                                                   int(L.nparts));
     }
     if (single) {
         const int64_t groups = int64_t(BH) * a->S * kD / 8;
