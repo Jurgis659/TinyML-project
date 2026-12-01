@@ -76,6 +76,21 @@ def load(paths):
 
 def report(records, out):
     out.mkdir(parents=True, exist_ok=True)
+    config = records["fa2"][1]["config"]
+    schedule = [(r["step"], r["sigma"], r["noise_sha256"]) for r in records["fa2"][2]]
+    matched = {key: config[key] for key in MATCH}
+    matched["verified_full_noise_schedule_sha256"] = hashlib.sha256(
+        json.dumps(schedule, separators=(",", ":")).encode()).hexdigest()
+    (out / "matched-inputs.json").write_text(json.dumps(matched, indent=2) + "\n")
+    with (out / "loss-per-step.csv").open("w", newline="") as f:
+        fields = ["method", "step", "sigma", "elapsed_training_seconds", "loss", "grad_norm", "noise_sha256"]
+        writer = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
+        writer.writeheader()
+        for method in METHODS:
+            for row in records[method][2]:
+                writer.writerow({"method": method, **{key: row[key] for key in fields[1:]}})
+    (out / "checkpoint-image-scores.json").write_text(json.dumps(
+        {method: records[method][1]["samples"] for method in METHODS}, indent=2, allow_nan=False) + "\n")
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), constrained_layout=True)
     summary = []
     excursions = {}
