@@ -34,6 +34,9 @@ AttnFn = Callable[[Tensor, Tensor, Tensor], Tensor]
 TASKS: dict[str, str] = {"line": "y = 2x - 1", "curve": "y = sin(3x) + 0.5x"}
 """The two regression targets; a run fits one of them on every batch row."""
 
+EXTRA_TASKS: dict[str, str] = {"quadratic": "y = x^2 + x", "trig": "y = sin(2x) + cos(3x)"}
+"""Further targets :func:`target` knows (not part of the saved problem file)."""
+
 
 @dataclass(frozen=True)
 class Config:
@@ -60,7 +63,11 @@ def target(x: Tensor, task: str) -> Tensor:
         return 2.0 * x - 1.0
     if task == "curve":
         return torch.sin(3.0 * x) + 0.5 * x
-    raise ValueError(f"unknown task {task!r}; choose from {sorted(TASKS)}")
+    if task == "quadratic":
+        return x * x + x
+    if task == "trig":
+        return torch.sin(2.0 * x) + torch.cos(3.0 * x)
+    raise ValueError(f"unknown task {task!r}; choose from {sorted({**TASKS, **EXTRA_TASKS})}")
 
 
 def draw_x(cfg: Config, g: torch.Generator) -> Tensor:

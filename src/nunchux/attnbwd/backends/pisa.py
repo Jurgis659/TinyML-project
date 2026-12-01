@@ -20,8 +20,10 @@ Extras: ``density`` (gate density, default 0.5), ``order`` (1 or 2, default 2),
 ``kept`` (int32 ``[B*H, Tq, NS]`` chunk ids per 256-row query tile; overrides the
 gate), ``protected_ranges`` (token ranges the gate always keeps), ``chunk_stats``
 (backward only: the forward's ``(kc, vc, h)``, recomputed when absent), ``engine``
-(the backward implementation: ``"fa4"``, the composite above, or ``"triton"``, the
-fused deterministic kernels of :mod:`.pisa_triton` fed the same keep set and chunk
+(the backward implementation: ``"fa4"``, the composite above, ``"triton"``, the
+fused deterministic kernels of :mod:`.pisa_triton`, ``"cuda"``, their tcgen05
+counterpart in :mod:`.pisa_cuda`, or ``"cuda_single"``, the single-pass variant of
+the latter (faster; ``dq`` not bit-reproducible), all fed the same keep set and chunk
 statistics), ``p_byte`` (``engine="triton"`` only: the byte-estimated P in the exact
 half's ``dV`` product; the byte grid is taken relative to the merged lse because no
 PiSA forward exposes a row max).
@@ -162,6 +164,7 @@ class PisaBackend(CoupledBackend):
     def __init__(self) -> None:
         self._fa4 = FA4Backend()
         self._triton: Any = None
+        self._cuda: Any = None
 
     # ----------------------------------------------------------------- forward
 
@@ -264,8 +267,10 @@ class PisaBackend(CoupledBackend):
         already decided). Without ``chunk_stats`` the chunk statistics are recomputed
         with omni's reduce kernel; with them (captured production tensors, say) neither
         engine needs omni.
-        ``engine="triton"`` hands the same tuple to :class:`.pisa_triton.PisaTritonBackend`;
-        ``p_byte`` (that engine only) uses the byte-estimated P in the exact half's
+        ``engine="triton"`` hands the same tuple to :class:`.pisa_triton.PisaTritonBackend`
+        and ``engine="cuda"`` / ``"cuda_single"`` to :class:`.pisa_cuda.PisaCudaBackend`
+        (two passes over the kept block pairs, or one);
+        ``p_byte`` (the Triton engine only) uses the byte-estimated P in the exact half's
         ``dv`` product, on a grid relative to the merged lse (no row max is available).
         """
         if kept is None:
@@ -282,9 +287,9 @@ class PisaBackend(CoupledBackend):
                 kc, vc, h, _bias = kernels.fused_chunk_reduce_nhd(k, v)
             else:
                 kc, vc, h = chunk_stats
-            if engine == "triton":
-                return self._triton_backward(
-                    spec, q, k, v, out, dout, lse, kept, order, kc, vc, h, p_byte
+            if engine in ("triton", "cuda", "cuda_single"):
+                return self._fused_backward(
+                    engine, spec, q, k, v, out, dout, lse, kept, order, kc, vc, h, p_byte
                 )
             keep = kept_to_block_mask(kept, B, H, N)
 
@@ -303,8 +308,9 @@ class PisaBackend(CoupledBackend):
             dv = (dv_e.float() + dv_s.transpose(1, 2)).to(q.dtype)
         return dq, dk, dv
 
-    def _triton_backward(
+    def _fused_backward(
         self,
+        engine: str,
         spec: AttnSpec,
         q: torch.Tensor,
         k: torch.Tensor,
@@ -319,20 +325,43 @@ class PisaBackend(CoupledBackend):
         h: torch.Tensor,
         p_byte: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """The ``engine="triton"`` path: omni's ``(kc, vc, h)`` as ``(kc, vc / L, h)``.
+        """The fused engines: omni's ``(kc, vc, h)`` as ``(kc, vc / L, h)``.
 
-        ``p_byte`` goes through without a ``rowmax`` (none of the PiSA forwards keeps
-        one), so the Triton backend takes the byte grid relative to the merged lse.
+        ``engine="triton"`` runs :class:`.pisa_triton.PisaTritonBackend`, ``engine="cuda"``
+        and ``"cuda_single"`` :class:`.pisa_cuda.PisaCudaBackend`. ``p_byte`` (Triton only)
+        goes through without a ``rowmax`` (none of the PiSA forwards keeps one), so the
+        Triton backend takes the byte grid relative to the merged lse.
         """
-        if self._triton is None:
-            from nunchux.attnbwd.backends.pisa_triton import PisaTritonBackend  # noqa: PLC0415
-
-            self._triton = PisaTritonBackend()
         B, S, H, D = q.shape
+        hmat = h.reshape(B * H, D, D)
+        if engine != "triton":  # the launch divides omni's chunk sums by the chunk lengths itself
+            if self._cuda is None:
+                from nunchux.attnbwd.backends.pisa_cuda import PisaCudaBackend  # noqa: PLC0415
+
+                self._cuda = PisaCudaBackend()
+            return self._cuda.backward(
+                spec,
+                q,
+                k,
+                v,
+                out,
+                dout,
+                lse,
+                kept=kept,
+                order=order,
+                chunk_stats=(kc, vc, hmat),
+                v_sum=True,
+                single_pass=engine == "cuda_single",
+            )
         N = kc.shape[2]
         lens = torch.full((N,), float(CHUNK_K), device=q.device, dtype=torch.float32)
         lens[-1] = S - (N - 1) * CHUNK_K
         vbar = (vc.float() / lens.view(1, 1, N, 1)).to(vc.dtype)
+        stats = (kc, vbar, hmat)
+        if self._triton is None:
+            from nunchux.attnbwd.backends.pisa_triton import PisaTritonBackend  # noqa: PLC0415
+
+            self._triton = PisaTritonBackend()
         return self._triton.backward(
             spec,
             q,
@@ -343,7 +372,7 @@ class PisaBackend(CoupledBackend):
             lse,
             kept=kept,
             order=order,
-            chunk_stats=(kc, vbar, h.reshape(B * H, D, D)),
+            chunk_stats=stats,
             p_byte=p_byte,
         )
 
@@ -432,10 +461,14 @@ class PisaBackend(CoupledBackend):
         )
 
 
+ENGINES = ("fa4", "triton", "cuda", "cuda_single")
+"""The backward implementations of the coupled backend."""
+
+
 def _check_engine(engine: str, p_byte: bool) -> None:
     """Validate the ``engine`` / ``p_byte`` combination."""
-    if engine not in ("fa4", "triton"):
-        raise ValueError(f"engine must be 'fa4' or 'triton', got {engine!r}")
+    if engine not in ENGINES:
+        raise ValueError(f"engine must be one of {', '.join(map(repr, ENGINES))}, got {engine!r}")
     if p_byte and engine != "triton":
         raise ValueError("p_byte needs engine='triton'")
 
@@ -488,8 +521,8 @@ def pisa_attention(
 
     ``kept`` overrides the gate (tests share a keep set with the reference); otherwise
     the production gate selects at ``density``. ``engine`` picks the backward
-    (``"fa4"`` composite or ``"triton"`` fused); ``p_byte`` (Triton only) uses the
-    byte-estimated P in the exact half's ``dv`` product. Equivalent to
+    (``"fa4"`` composite, ``"triton"`` fused or ``"cuda"`` fused on tcgen05); ``p_byte``
+    (Triton only) uses the byte-estimated P in the exact half's ``dv`` product. Equivalent to
     ``attention(q, k, v, backend="pisa", ...)``.
     """
     from nunchux.attnbwd.api import attention  # noqa: PLC0415

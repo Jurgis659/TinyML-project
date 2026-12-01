@@ -11,8 +11,9 @@ verdict per backend for one call. This page is the same information in prose.
 | `triton` | bwd | any CUDA | 128 | bf16 | no | no | no | yes (no atomics) | `folded`, `p_byte`, `beta`, `rowmax`, `preprocess` | `triton` |
 | `sdpa` | fwd, bwd | any CUDA | multiples of 8 up to 256 | bf16, fp16 | yes | no | yes | no | | torch |
 | `reference` | fwd, bwd | any device | any | bf16, fp16, fp32, fp64 | yes | no | yes | yes | | torch |
-| `pisa` | coupled | 100, 103 | 128 | bf16 | no | own gate | no | no (`engine="triton"`: yes) | `density`, `order`, `kept`, `protected_ranges`, `chunk_stats`, `engine`, `p_byte` | nunchux-omni PiSA kernels, `flash_attn.cute.interface` |
+| `pisa` | coupled | 100, 103 | 128 | bf16 | no | own gate | no | no (`engine="triton"` / `"cuda"`: yes; `"cuda_single"`: `dk`, `dv` only) | `density`, `order`, `kept`, `protected_ranges`, `chunk_stats`, `engine`, `p_byte` | nunchux-omni PiSA kernels, `flash_attn.cute.interface` |
 | `pisa_triton` | bwd (never auto) | any CUDA | 128 | bf16 | no | PiSA keep set | no | yes (no atomics) | `kept`, `order`, `chunk_stats`, `folded`, `p_byte`, `beta`, `rowmax`, `preprocess`, `density`, `protected_ranges` | `triton` |
+| `pisa_cuda` | bwd (never auto) | 100, 103 | 128 | bf16 | no | PiSA keep set | no | yes (no atomics); with `single_pass` `dk`, `dv` only | `kept`, `order`, `chunk_stats`, `folded`, `delta`, `v_sum`, `single_pass`, `density`, `protected_ranges` | `_lib/libnunchux_attnbwd_pisa.so` (`make pisa-cuda`) |
 | `cuda` | bwd (never auto) | 90, 100, 103, 120 | 128 | bf16 | | | | | | the compiled `nunchux.attnbwd._C` |
 
 Priority for `auto` (backward): `fa4 > triton > sdpa > reference` on sm90/100/103/120,
@@ -158,6 +159,196 @@ bf16 floor (ratios at most 1.0) for S in {1024, 2091}, orders {1, 2}, `NS` in {2
 density 1.0 `dv` bit-identical to the dense Triton backward; deterministic; padding
 and duplicate `kept` entries change nothing; `folded` and `p_byte` against their
 torch models; opcheck and a `torch.compile` smoke.
+
+
+## `pisa_cuda`
+
+The same backward as `pisa_triton` (same math and rounding points;
+`backends/_pisa_reference.pisa_backward` is the definition) written against the Blackwell
+tensor core and TMA in `kernels/tcgen05/pisa_bwd.cu`, for sm_100 / sm_103. Reachable by
+name only, and as `engine="cuda"` / `engine="cuda_single"` of the coupled `pisa` backend
+(arm names `attnbwd:pisa:cuda:...`, `attnbwd:pisa:cuda_single:...`). One host call
+launches everything. Two variants.
+
+**Two pass** (the default, `engine="cuda"`): `pisa_triton`'s reduction structure.
+
+1. `bf16(h)` (order 2), and `vbar = bf16(vc / L)` when the caller passes omni's chunk sums
+   (`v_sum=True`, what the coupled engines do);
+2. dQ, one program per 128 query rows: the tile's kept chunks exactly, every other chunk
+   as a virtual token in blocks of 128 chunks; the same program computes the row term
+   `rowsum(dO * O)` (unless `delta` is passed), the order-2 row term and its tile's part
+   of `dh`;
+3. the `dh` reduce (parts summed in tile order, times `scale / S`, to bf16);
+4. the virtual-token dK/dV over 512-row query slices (partials summed in slice order by
+   the next kernel);
+5. dK/dV, one program per chunk: the exact half over the query tiles that keep the chunk,
+   then the scatter epilogue.
+
+No atomics, fixed reduction order: two runs are bit-identical, and with every chunk kept
+`dv` is bit-identical to `pisa_triton`'s.
+
+**Single pass** (`single_pass=True`, `engine="cuda_single"`): P and dS of a kept block
+pair are evaluated once instead of twice. Step 2 keeps only the virtual tokens and writes
+the tile's start value of an fp32 `[B*H, S, D]` dQ accumulator; step 5 becomes a program
+that, per kept pair, also forms `dq_i = dS^T k` and adds it to the accumulator with TMA
+reduce-adds; a last kernel scales and rounds the accumulator to `dq`. Programs that keep
+the same query tile add in the order they get there, so:
+
+* `dk` and `dv` are bit-identical to the two-pass kernels (and reproducible);
+* `dq` is the same sum in another fp32 order: 1e-5 to 1e-4 relative from the two-pass
+  `dq` and between two runs, against a bf16 rounding of 2.5e-3 for the gradient itself.
+
+The training forward is not bit-reproducible either (omni folds `h` with fp32 atomics),
+and a dense FA4 backward has the same property in `dq`.
+
+Every tensor-core program has the same shape. It owns 128 rows (its two operand tiles
+stay in shared memory) and visits 128-row tile pairs loaded by TMA. Eight warps compute
+(`P = exp2(...)`, `G = P (dP - D)`, packed to bf16 as the A operand of the accumulation),
+a ninth only issues: one lane the MMAs, one lane the TMA loads. The roles meet through
+mbarriers, so the tensor core computes the next item's scores while the threads are
+inside the current one. In the single-pass program the packed P goes back to TMEM right
+after the softmax, so `dv` runs while the threads compute dS; dS goes to a shared operand
+tile (the A operand of `dq` has to be its transpose, which TMEM cannot give); `dq` lands
+on the dP columns, and the compute warps take it out between the two phases of the next
+item and hand it to the reduce-adds.
+
+Three things about the hardware that the layout follows (all measured here):
+
+* **Shared-memory banks.** A thread stages its TMEM lane's row, 16 bytes at a time. In a
+  plain row-major tile the rows are 128 bytes apart, so every lane of a warp hits the
+  same four of the 32 banks and a store takes 32 passes instead of four; that also stalls
+  the other warps. Every staged tile (bf16 and fp32) therefore uses the 128-byte swizzle
+  and is stored through a swizzled tensor map. This made the two-pass kernels 4 to 8%
+  faster (14 to 17% with no chunk kept) and took the first single-pass program from 5.8
+  to 3.7 us per block pair.
+* **Registers.** The assembler allots 168 registers a thread for up to 384 threads and
+  128 above. The compute loop needs about 168: forced to 128 it spills and the two-pass
+  dK/dV kernel takes 32% longer. So the single pass has no separate reduce warps (FA4
+  has four) and `setmaxnreg` cannot help: a program can only move registers between its
+  own warps.
+* **Reduce-add bandwidth.** Moving a 64 KB dQ tile from shared memory into the
+  accumulator takes at least 1.5 us per SM with all 148 SMs busy (6 TB/s), whatever the
+  box shape; a plain store takes 1.3 us. FA4 halves this with its 256-row two-CTA tiles
+  (one dQ per two block pairs).
+
+The kernels are a torch-free shared library loaded with ctypes (`make pisa-cuda`, or
+`scripts/build_pisa_cuda.sh OUT` and `NUNCHUX_ATTNBWD_PISA_CUDA_LIB=OUT`); one build
+serves every venv on the host. Not supported: `p_byte` (the byte-estimated P), more than
+2048 chunks (S > 262144). A keep row is walked in ascending chunk order whatever order
+it was passed in.
+
+### Timing
+
+Measured on an idle B300 (sm_103, 148 SMs) on 2026-12-01, flash-attn 4.0.0b25. Every
+column runs on the same bf16 `[B, S, H, 128]` tensors and the same saved forward state
+(keep sets from omni's production gate, order 2). GPU time is the sum of the durations
+of every kernel a call launches (CUPTI through `torch.profiler`, median of 15); wall is
+cuda events around the call (median of 30) and adds host and launch overhead. The GPU
+was checked free (no process, 0 MiB) before and after; a second run repeated every GPU
+time within 1% and the wall time of the dense and CUDA columns within 2%, while the wall
+time of the composite and of the Triton engine moved by up to 20% (host side). SMOKE
+grade all the same: the GPUs on this host are shared.
+
+What each column computes:
+
+* dense FA4: the dense attention gradient, FA4's default (`dq` adds race) and
+  `deterministic=True` (ordered). Not PiSA's gradient: the reference point for cost.
+* FA4 sparse: FA4's block-sparse backward on the same keep set, i.e. the exact half
+  alone, without the virtual-chunk compensation. Not a complete PiSA backward.
+* the four `pisa` engines: the complete PiSA backward (exact half, virtual tokens,
+  order-2 term, scatter).
+
+FA4 is the same arithmetic as these kernels: bf16 operands, fp32 score / dP / gradient
+accumulators, P and dS rounded to bf16 for the accumulation matmuls (`ds_dtype =
+q_dtype` in `flash_bwd_sm100.py`), bf16 results. With every chunk kept and FA4's own
+`out` and `lse`, this backend's `dv` is bit-identical to dense FA4's, `dk` and `dq`
+agree to 1e-5 and 1e-4, and all three have the same 2.5e-3 error against fp32 autograd.
+
+GPU time, microseconds:
+
+| B | S | H | density | dense FA4 | dense FA4, ordered | FA4 sparse (exact half only) | `fa4` engine | `triton` | `cuda` | `cuda_single` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 4096 | 8 | 0.25 | 143 | 175 | 86 | 1051 | 260 | 173 | 163 |
+| 1 | 4096 | 8 | 0.5 | 142 | 177 | 96 | 1056 | 306 | 210 | 174 |
+| 1 | 8192 | 8 | 0.25 | 509 | 576 | 207 | 2002 | 543 | 426 | 361 |
+| 1 | 8192 | 8 | 0.5 | 509 | 573 | 310 | 2106 | 891 | 644 | 485 |
+| 1 | 4224 | 24 | 0.25 | 440 | 485 | 189 | 2266 | 573 | 397 | 360 |
+| 1 | 4224 | 24 | 0.5 | 439 | 488 | 268 | 2347 | 831 | 567 | 460 |
+| 2 | 4224 | 24 | 0.5 | 840 | 950 | 533 | 5150 | 1695 | 1033 | 843 |
+
+Wall, microseconds:
+
+| B | S | H | density | dense FA4 | dense FA4, ordered | FA4 sparse (exact half only) | `fa4` engine | `triton` | `cuda` | `cuda_single` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 4096 | 8 | 0.25 | 192 | 235 | 146 | 2127 | 764 | 229 | 225 |
+| 1 | 4096 | 8 | 0.5 | 192 | 236 | 158 | 2792 | 870 | 269 | 237 |
+| 1 | 8192 | 8 | 0.25 | 554 | 628 | 265 | 3483 | 928 | 485 | 421 |
+| 1 | 8192 | 8 | 0.5 | 551 | 628 | 366 | 3612 | 1200 | 699 | 544 |
+| 1 | 4224 | 24 | 0.25 | 481 | 535 | 241 | 3825 | 998 | 456 | 421 |
+| 1 | 4224 | 24 | 0.5 | 482 | 537 | 320 | 3912 | 1187 | 622 | 517 |
+| 2 | 4224 | 24 | 0.5 | 883 | 976 | 552 | 5997 | 2034 | 1086 | 900 |
+
+So, among complete PiSA backwards, `cuda_single` is 1.2 to 1.3 times faster than `cuda`
+at density 0.5 and 1.05 to 1.2 at 0.25, 1.5 to 2 times faster than `triton` in GPU time
+(2 to 3.7 in wall time) and 4 to 6 times faster than the composite (6 to 12 in wall
+time). Against the
+dense FA4 backward, in GPU time: at density 0.25 it is 14% slower at S = 4096, H = 8
+and 18 to 29% faster at the larger sizes; at density 0.5 it is 23% slower at S = 4096,
+H = 8, level at S = 4224, H = 24 (5% slower at B = 1, equal at B = 2) and 5% faster at
+S = 8192, H = 8.
+
+### Where the time goes
+
+Per 128 x 128 block pair, SM time with every chunk kept: dense FA4 1.9 to 2.0 us (2.1
+to 2.2 us with `FA_DISABLE_2CTA=1`, which gives it this kernel's 128-row tiles); the
+single-pass program 2.9 to 3.1 us; the two-pass kernels 2.1 (dQ) plus 2.3 to 2.5 (dK/dV),
+4.4 to 4.6 together. The single pass is slower than FA4 per pair by the dQ hand-off: it shares the
+compute warps here (see registers above), and FA4's two-CTA tiles halve the reduce-add
+traffic.
+
+With no chunk kept the kernels still take 62 us (S = 4096, H = 8), 120 us (S = 8192,
+H = 8) and 173 us (S = 4224, H = 24) in the two-pass variant, 71, 128 and 187 us in the
+single pass: the virtual tokens, the `dh` scatter and about 10 us of fixed cost per
+program, whatever the density. That is 39% of a dense FA4 backward at S = 4224, H = 24
+and is what now keeps density 0.5 from beating it there. The dK/dV programs are also
+unbalanced on these benchmark tensors (the gate keeps the same chunks in every tile, so
+a quarter of the programs carry all the work at density 0.25), which costs a quarter of
+that kernel at S = 4096, H = 8.
+
+What that fixed cost is made of (S = 4224, H = 24, no chunk kept, the issuing thread's
+time between the program's synchronisation points, microseconds per program):
+
+| | dQ program (virtual tokens only) | dK/dV program with no item |
+| --- | --- | --- |
+| until the owner tiles have landed | 3.4 | 3.5 |
+| order-2 prologue and the virtual item | 4.1 | - |
+| part of `dh`: rescale q, matmul, staging | 2.1 | - |
+| `dhb` load (issued in the epilogue) and the scatter matmuls | - | 2.2 |
+| centring, combining, staging | - | 0.7 |
+| until the staged tiles have been read by the TMA | 1.4 | 2.3 |
+| total | 11.0 | 8.7 |
+
+So the floor is about three TMA round trips in series per program, in some 1600
+programs, more than it is work. Two things that do not help (measured): ending a program
+on the read of its staged tiles instead of the completion of the stores (no change, the
+read is the wait), and, in the single pass, dropping the fence or the read wait of the
+dQ hand-off (no gain; the reduce-adds themselves are 5 to 6% of that kernel, the rest of
+the hand-off is the TMEM loads and shared-memory stores). Unconstrained, the single-pass
+program wants 190 registers a thread.
+
+Tests: `tests/attnbwd/backends/test_pisa_cuda.py` (the `pisa_triton` suite, plus
+agreement with the Triton engine, tiny / unaligned / long sequences and the coupled
+`engine="cuda"`); `test_pisa_cuda_single.py` (the single pass: parity with the fp32
+reference from no chunk kept to every chunk kept, `dk` / `dv` bit-identical to the
+two-pass kernels and `dq` within 1e-3 of them in every case, what is reproducible between
+runs, dead chunks and odd keep rows, the folded mode, an explicit row term and chunk
+sums, tiny / unaligned / long sequences, sharp regimes, the coupled
+`engine="cuda_single"`); and `test_pisa_cuda_fit.py`: small optimisation problems solved
+through both variants (`mean(o^2 + o)`, `mean(sin o)`, `mean(cos 2o + o^2/2)` minimised
+to their known optima, a pattern-matching problem only `dq` / `dk` can solve, and
+function fits of `2x - 1`, `x^2 + x`, `sin(3x) + 0.5x`, `sin(2x) + cos(3x)`), each
+against the loss curve of the exact fp32 gradient.
+`examples/regression_fit/run_pisa_cuda.py` prints the same as tables.
 
 ## `cuda`
 

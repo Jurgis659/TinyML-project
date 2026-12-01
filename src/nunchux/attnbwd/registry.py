@@ -143,6 +143,12 @@ def _pisa_triton() -> Backend:
     return PisaTritonBackend()
 
 
+def _pisa_cuda() -> Backend:
+    from nunchux.attnbwd.backends.pisa_cuda import PisaCudaBackend  # noqa: PLC0415
+
+    return PisaCudaBackend()
+
+
 register_backend("reference", _reference, kinds=("fwd", "bwd"))
 register_backend("sdpa", _sdpa, kinds=("fwd", "bwd"))
 register_backend("fa4", _fa4, kinds=("fwd", "bwd"))
@@ -150,3 +156,4 @@ register_backend("triton", _triton, kinds=("bwd",))
 register_backend("cuda", _cuda, kinds=("bwd",))
 register_backend("pisa", _pisa, kinds=("fwd", "bwd"))
 register_backend("pisa_triton", _pisa_triton, kinds=("bwd",))
+register_backend("pisa_cuda", _pisa_cuda, kinds=("bwd",))

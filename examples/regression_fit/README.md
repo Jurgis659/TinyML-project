@@ -55,3 +55,24 @@ intercept -0.981, R^2 0.99965, with the loss curve up to 7.7x above the dense on
 Caveat: the MSE gradients here are small (`dout` max 3e-4), so max-abs errors of kernel
 and floor are both one bf16 ulp and the max-abs floor ratio saturates at exactly 1.00.
 The rRMSE and cosine columns carry the information. Timings are SMOKE grade.
+
+## Small optimisation problems for `pisa_cuda`
+
+`run_pisa_cuda.py` solves a set of small problems through the tcgen05 PiSA backward (its
+two-pass and its single-pass variant) and through the Triton kernels and the fp32
+autograd gradient of the same function, from the same start: direct minimisation of `mean(o^2 + o)`, `mean(sin o)` and
+`mean(cos 2o + o^2/2)` over the attention operands (known optima -1/4, -1, -0.0202), a
+pattern-matching problem that only `dq` / `dk` can solve, and fits of `2x - 1`,
+`x^2 + x`, `sin(3x) + 0.5x` and `sin(2x) + cos(3x)` with the regressor above.
+
+```bash
+make pisa-cuda
+CUDA_VISIBLE_DEVICES=0 PYTHON_GIL=0 PYTHONPATH=src ~/nunchux-omni/.venv/bin/python \
+    examples/regression_fit/run_pisa_cuda.py
+```
+
+Result of 2026-12-01 on a B300, the same for both variants: the three minimisations end
+at -0.24999, -1.00000 and -0.0202; the pattern problem goes from 2.013 to 0.655 (exact
+gradient: 0.654); every fit reaches held-out R^2 of 0.999 or better, with loss curves
+within 8% of the exact-gradient run (the Triton kernels: the same).
+`tests/attnbwd/backends/test_pisa_cuda_fit.py` asserts these for both variants.

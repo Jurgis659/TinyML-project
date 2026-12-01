@@ -13,8 +13,8 @@ GPU ?= 0
 # from that repo's venv with this package on the path (make test-pisa).
 OMNI_PY ?= $(HOME)/nunchux-omni/.venv/bin/python
 
-.PHONY: setup setup-nocuda rebuild rebuild-nocuda test test-cpu test-gpu test-pisa lint \
-        format dist dist-cpu check-wheel bench demo clean
+.PHONY: setup setup-nocuda rebuild rebuild-nocuda pisa-cuda test test-cpu test-gpu test-pisa \
+        test-pisa-cuda lint format dist dist-cpu check-wheel bench demo clean
 
 setup:            ## venv + editable install with the CUDA extension (local archs)
 	uv sync $(EXTRAS) --no-install-project
@@ -31,6 +31,9 @@ rebuild:          ## reinstall editable with the CUDA extension
 rebuild-nocuda:   ## reinstall editable without the CUDA extension
 	NUNCHUX_ATTNBWD_CUDA=0 uv pip install -e . --no-build-isolation --no-deps --force-reinstall
 
+pisa-cuda:        ## build the tcgen05 PiSA backward library (sm_100 / sm_103; needs nvcc >= 12.9)
+	NVCC=$(NVCC) scripts/build_pisa_cuda.sh
+
 test:             ## all tests on GPU $(GPU)
 	CUDA_VISIBLE_DEVICES=$(GPU) uv run --no-sync pytest
 
@@ -42,6 +45,11 @@ test-gpu:         ## GPU tests only; requires the extension to be present
 
 test-pisa:        ## PiSA backend tests from the nunchux-omni venv (OMNI_PY)
 	CUDA_VISIBLE_DEVICES=$(GPU) PYTHONPATH=src $(OMNI_PY) -m pytest tests/attnbwd/backends/test_pisa.py
+
+test-pisa-cuda:   ## tcgen05 PiSA backward tests from the nunchux-omni venv (adds the coupled engine tests)
+	CUDA_VISIBLE_DEVICES=$(GPU) PYTHONPATH=src $(OMNI_PY) -m pytest \
+	    tests/attnbwd/backends/test_pisa_cuda.py tests/attnbwd/backends/test_pisa_cuda_single.py \
+	    tests/attnbwd/backends/test_pisa_cuda_fit.py
 
 lint:
 	uv run --no-sync ruff check .
