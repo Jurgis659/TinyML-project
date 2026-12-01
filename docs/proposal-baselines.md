@@ -13,3 +13,5 @@ PYTHONPATH=src:benchmarks python benchmarks/check_proposal_baselines.py --output
 ```
 
 The preflight reports output/gradient rRMSE and cosine against a fixed-gate FP64 oracle, the BF16 reference error, and bitwise repeatability. It includes a partial chunk and sharply peaked logits. Use `--reference-only` to check virtual-chunk aggregation on CPU.
+
+[Recorded B200 preflight](../benchmarks/results/proposal-baselines/b200-preflight.json) used PyTorch 2.14.0+cu130. Across four sequence lengths and all four measured tensors per method, the maximum rRMSE was 0.00484 for FA2 and 0.00556 for each FA4-based baseline. Minimum cosine across all methods was 0.9999845. Sparse FA4 and PiSA FA4 reproduced all 16 tensors bitwise. FA2 reproduced 13 of 16, with small run-to-run differences in query gradients.

@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 
 import torch
@@ -50,8 +51,13 @@ def reference_merge_check(device="cpu"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference-only", action="store_true")
+    parser.add_argument("--deterministic-fa2-only", action="store_true",
+                        help="Qualify the native FA2 deterministic dQ reduction separately")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.deterministic_fa2_only:
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+        torch.use_deterministic_algorithms(True)
     reference_merge_check()
     if args.reference_only:
         print("CPU merge and partial-chunk checks passed.")
@@ -67,7 +73,7 @@ def main():
         q, k = q * contrast, k * contrast
         qkv = (q, k, v)
         kept = select_kept(q, k, v, density=0.25)
-        for method in METHODS:
+        for method in (("fa2",) if args.deterministic_fa2_only else METHODS):
             fixed_gate = None if method == "fa2" else kept
             impl = lambda *xs, kept: baseline_attention(method, *xs, kept=kept)
             oracle = lambda *xs, kept: baseline_reference(method, *xs, kept=kept)
@@ -86,11 +92,14 @@ def main():
                 assert metrics["rrmse"] < 0.1 and metrics["cosine"] > 0.99, (method, seq, name, metrics)
                 measured[name] = {"implementation": metrics, "bf16_control": error_metrics(reference_bf16, truth),
                                   "repeat_bitwise_equal": torch.equal(value, check)}
+            if args.deterministic_fa2_only:
+                assert all(m["repeat_bitwise_equal"] for m in measured.values()), (method, seq, measured)
             record = {"method": method, "length": seq, "q_k_amplitude": contrast, "measurements": measured}
             cases.append(record)
             print(json.dumps(record, allow_nan=False), flush=True)
     if args.output:
-        results = {"torch": torch.__version__, "gpu": torch.cuda.get_device_name(), "seed": 22025, "cases": cases}
+        results = {"torch": torch.__version__, "gpu": torch.cuda.get_device_name(), "seed": 22025,
+                   "torch_deterministic_algorithms": torch.are_deterministic_algorithms_enabled(), "cases": cases}
         args.output.write_text(json.dumps(results, allow_nan=False, indent=2) + "\n")
 
 
