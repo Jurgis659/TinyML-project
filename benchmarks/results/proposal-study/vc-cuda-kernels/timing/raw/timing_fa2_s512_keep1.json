@@ -1,0 +1,88 @@
+{
+  "torch": "2.14.0+cu130",
+  "cuda_build": "13.0",
+  "seed": 22026,
+  "hardware": "NVIDIA B200",
+  "device": "cuda",
+  "mode": "timing",
+  "method": "fa2",
+  "keep_fraction": 1.0,
+  "method_label": "fa2",
+  "shape_bshd": [
+    1,
+    512,
+    2,
+    128
+  ],
+  "timing": {
+    "forward": {
+      "wall_us": [
+        185.592,
+        167.306,
+        148.305,
+        139.972,
+        134.833,
+        137.305,
+        135.008,
+        131.603,
+        146.412,
+        135.519,
+        133.656,
+        133.048,
+        131.401,
+        130.425,
+        129.791
+      ],
+      "median_us": 135.008,
+      "pytorch_peak_allocated_bytes": 70587392,
+      "pytorch_extra_peak_bytes": 2380800
+    },
+    "combined": {
+      "wall_us": [
+        1330.627,
+        1345.27,
+        1299.922,
+        1355.874,
+        1434.536,
+        1462.098,
+        1461.116,
+        1381.913,
+        1498.103,
+        1691.837,
+        1399.279,
+        1580.998,
+        1411.257,
+        962.182,
+        1024.171
+      ],
+      "median_us": 1399.279,
+      "pytorch_peak_allocated_bytes": 70587392,
+      "pytorch_extra_peak_bytes": 2380800
+    },
+    "backward": {
+      "wall_us": [
+        1014.142,
+        1020.652,
+        1028.728,
+        1028.75,
+        855.023,
+        604.439,
+        1010.154,
+        873.499,
+        969.774,
+        1057.937,
+        732.345,
+        1035.788,
+        783.179,
+        1107.875,
+        1048.673
+      ],
+      "median_us": 1014.142,
+      "pytorch_peak_allocated_bytes": 69788672,
+      "pytorch_extra_peak_bytes": 1314816
+    }
+  },
+  "timing_scope": "Synchronized wall time. Forward and combined include preprocessing. Backward retains a single saved-state graph. Memory is PyTorch allocator only.",
+  "warmup": 3,
+  "repetitions": 15
+}
