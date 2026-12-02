@@ -60,14 +60,75 @@ typedef struct NunchuxVcPrepArgs {
     void *stream;
 } NunchuxVcPrepArgs;
 
+/**
+ * @brief The two halves of ``prep_codes``: the operand codes depend only on the forward
+ * (``qh, kh, rh`` to ``kq, rq, qq, ek, er, eq, rnorm``), so a forward can form them once;
+ * the gradient half (``out, dout, lse`` to ``hq, dterm, cb8, haux, hn``) runs per backward.
+ */
+int nunchux_attnbwd_vc_cuda_prep_operands(const NunchuxVcPrepArgs *args, char *err, int errlen);
+int nunchux_attnbwd_vc_cuda_prep_gradient(const NunchuxVcPrepArgs *args, char *err, int errlen);
 int nunchux_attnbwd_vc_cuda_prep_codes(const NunchuxVcPrepArgs *args, char *err, int errlen);
 int nunchux_attnbwd_vc_cuda_prep_records(const NunchuxVcPrepArgs *args, char *err, int errlen);
+
+/**
+ * The operand codes of ``prep_operands`` straight from the model's q, k, v: the Hadamard rotation, the fold,
+ * the MXFP8 round trip, the value order and the block means in the same kernels as the tile exponent.
+ */
+typedef struct NunchuxVcModelArgs {
+    const void *q, *k, *v; /* bf16 [B, S, H, 128] the model's operands */
+    const int64_t *pi;     /* [B, H, Sk] the order of K and V, or NULL */
+    void *mu;              /* out: bf16 [B, NK, H, 128] value block means, or NULL: no smoothing */
+    uint8_t *kq, *rq, *qq;
+    int8_t *ek, *er, *eq; /* [BH, NK], [BH, NK], [BH, NQ] */
+    float *rnorm;         /* [BH, NK] largest row norm of R-hat in the chunk */
+    float fold;           /* softmax scale * log2(e), folded into Q-hat */
+    int32_t hb;           /* Hadamard block of the q / k rotation; 0: none */
+    int32_t B, H, Sq, Sk;
+    void *stream;
+} NunchuxVcModelArgs;
+
+int nunchux_attnbwd_vc_cuda_prep_model(const NunchuxVcModelArgs *args, char *err, int errlen);
+
+/**
+ * The value-guided order of K and V: ``iters`` iterations of Lloyd's k-means over the value rows of every
+ * head from the centroids in ``cent`` (updated in place), then the rows sorted by label.
+ */
+typedef struct NunchuxVcKmeansArgs {
+    const void *v;         /* bf16 [B, S, H, 128] */
+    float *cent;           /* in, out: [BH, K, 128] */
+    int32_t *label, *rank; /* workspace [BH, S] */
+    int32_t *hist;         /* workspace [BH, NT, K] */
+    int32_t *start;        /* workspace [BH, K + 1] */
+    int64_t *pi;           /* out: [B, H, S] */
+    int32_t B, H, S, K, iters;
+    void *stream;
+} NunchuxVcKmeansArgs;
+
+int nunchux_attnbwd_vc_cuda_kmeans(const NunchuxVcKmeansArgs *args, char *err, int errlen);
 
 /** @brief Bytes of ``workspace`` for a problem of this size. */
 uint64_t nunchux_attnbwd_vc_cuda_workspace_bytes(int32_t B, int32_t H, int32_t Sq);
 
 /** @brief Launch the backward on ``stream``; 0 on success, otherwise ``err`` holds the reason. */
 int nunchux_attnbwd_vc_cuda_bwd(const NunchuxVcBwdArgs *args, char *err, int errlen);
+
+/**
+ * The forward on the same code tiles (``prep_operands``): ``out = (W R-hat + rowsum_block(W) mu) / rowsum(W)``
+ * with ``W`` the ExpCast probability bytes of ``Q-hat K-hat^T``, and the LSE of the row sums.
+ */
+typedef struct NunchuxVcFwdArgs {
+    const uint8_t *qq, *kq, *rq; /* as in NunchuxVcBwdArgs */
+    const int8_t *eq, *ek, *er;  /* [BH, NQ], [BH, NK], [BH, NK] */
+    const void *mu;              /* bf16 [B, NK, H, 128] value block means, or NULL */
+    uint8_t *rec;                /* workspace [BH, NK, 4112] */
+    void *out;                   /* bf16 [B, Sq, H, 128] */
+    float *lse;                  /* [B, H, Sq] natural log */
+    int32_t B, H, Sq, Sk;
+    void *stream;
+} NunchuxVcFwdArgs;
+
+/** @brief Launch the forward on ``stream``; 0 on success, otherwise ``err`` holds the reason. */
+int nunchux_attnbwd_vc_cuda_fwd(const NunchuxVcFwdArgs *args, char *err, int errlen);
 
 #ifdef __cplusplus
 }

@@ -12,7 +12,7 @@ from torch.nn.functional import scaled_dot_product_attention
 from train import init_lora
 
 
-def dense_oracle(method, q, k, v, density):
+def dense_oracle(method, q, k, v, density, grouping=None):
     return scaled_dot_product_attention(
         q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     ).transpose(1, 2)

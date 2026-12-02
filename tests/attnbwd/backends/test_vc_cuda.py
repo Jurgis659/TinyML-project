@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from torch import Tensor
 
 from nunchux.attnbwd import mxfp8_reference as mx
 from nunchux.attnbwd.backends import _vc_reference as ref
@@ -105,6 +106,103 @@ class TestVcCuda:
             # an fp32 score or product one ulp apart can land on the other side of a code boundary
             assert same > 0.999, f"{name}: {same:.5f} of the elements identical"
             assert _rel(g, w16) < 2e-4, name
+
+    @pytest.mark.parametrize(
+        "shape", SHAPES, ids=lambda s: f"B{s[0]}_Sq{s[1]}_Sk{s[2]}_H{s[3]}_mu{int(s[4])}_x{s[5]}"
+    )
+    @pytest.mark.parametrize("ramp", [1.0, 60.0], ids=["flat", "ramp"])
+    def test_forward_matches_model(self, shape: tuple, ramp: float) -> None:
+        """The forward kernel against the fp64 model, within the bf16 noise floor.
+
+        ``ramp`` grows the keys along the sequence, so a row's largest score sits hundreds of
+        octaves above its first key tile's and the running reference has to move.
+        """
+        from nunchux.attnbwd.vc import forward_model  # noqa: PLC0415
+
+        qh, kh, rh, _, _, _, mu = _operands(*shape)
+        grow = torch.linspace(1.0, ramp, kh.shape[1], device=kh.device).view(1, -1, 1, 1)
+        kh = mx.mx_quant(kh.float() * grow, axis=-1).to(torch.bfloat16)
+        want, want_lse = forward_model(qh, kh, rh, mu)
+        got, got_lse = vc_cuda.forward_cuda(vc_cuda.prepare_operands(qh, kh, rh), mu)
+        assert torch.isfinite(got.float()).all()
+        assert _rel(got, want) < 2 * _rel(want.to(torch.bfloat16), want)
+        # a score one fp32 ulp apart can land on the other side of a byte boundary
+        assert float(((got_lse - want_lse).abs() < 1e-3).float().mean()) > 0.98
+
+    def test_grouping_is_reused_between_refreshes(self) -> None:
+        """A layer's grouping runs k-means every ``every`` calls; a stale order still trains."""
+        from nunchux.attnbwd.vc import ValueGrouping, vc_attention  # noqa: PLC0415
+
+        g = torch.Generator().manual_seed(3)
+        q, k, v = (
+            torch.randn(1, 640, 2, 128, generator=g).to("cuda", torch.bfloat16) for _ in range(3)
+        )
+        grouping = ValueGrouping(every=4)
+        first = grouping(v)
+        drifted = v + 0.05 * torch.randn_like(v)
+        assert all(grouping(drifted) is first for _ in range(3))
+        assert grouping(drifted) is not first
+        fresh = vc_attention(q, k, drifted, fwd="cuda")
+        grouping.pi = first  # the order of the values before they drifted
+        stale = vc_attention(q, k, drifted, grouping=grouping, fwd="cuda")
+        assert grouping.pi is first
+        assert _rel(stale, fresh) < 0.1
+
+    @pytest.mark.parametrize("shape", [(1, 1024, 2), (2, 777, 3), (1, 129, 2)], ids=str)
+    @pytest.mark.parametrize("hb", [64, 0], ids=["hb64", "hb0"])
+    @pytest.mark.parametrize("smooth", [True, False], ids=["smooth", "plain"])
+    def test_quantize_operands_matches_torch(self, shape: tuple, hb: int, smooth: bool) -> None:
+        """The fused preparation against the torch one; fp32 summation order moves few codes."""
+        from nunchux.attnbwd import vc  # noqa: PLC0415
+
+        batch, seq, heads = shape
+        g = torch.Generator().manual_seed(7)
+        q, k, v = (
+            torch.randn(batch, seq, heads, 128, generator=g).to("cuda", torch.bfloat16)
+            for _ in range(3)
+        )
+        v = v + torch.randn(batch, 1, heads, 128, generator=g).to(v)  # a mean worth removing
+        pi = vc.value_permutation(v)
+        qh, kh, rh, mu = vc._operands(q, k, v, 0.11, hb, smooth, pi)
+        want = vc_cuda.prepare_operands(qh, kh, rh)
+        got, got_mu = vc_cuda.quantize_operands(q, k, v, pi, scale=0.11, hb=hb, smooth=smooth)
+        for name in ("qq", "kq", "rq"):
+            same = float((getattr(got, name) == getattr(want, name)).float().mean())
+            assert same > 0.999, (name, same)
+        for name in ("eq", "ek", "er"):
+            assert torch.equal(getattr(got, name), getattr(want, name)), name
+        assert _rel(got.rnorm, want.rnorm) < 1e-3
+        assert (got_mu is None) == (mu is None)
+        if smooth:
+            assert _rel(got_mu, mu) < 1e-3
+        out, _ = vc_cuda.forward_cuda(got, got_mu)
+        ref, _ = vc_cuda.forward_cuda(want, mu)
+        assert _rel(out, ref) < 5e-3
+
+    @pytest.mark.parametrize("shape", [(1, 1024, 2), (2, 777, 3), (1, 100, 1)], ids=str)
+    def test_kmeans_kernel_groups_like_torch(self, shape: tuple) -> None:
+        """The k-means kernels: a permutation, reproducible, and as good a grouping as torch's."""
+        from nunchux.attnbwd import vc  # noqa: PLC0415
+
+        batch, seq, heads = shape
+        g = torch.Generator().manual_seed(11)
+        modes = torch.randn(batch, 8, heads, 128, generator=g) * 3
+        v = modes[:, torch.randint(0, 8, (seq,), generator=g)] + torch.randn(
+            batch, seq, heads, 128, generator=g
+        )
+        v = v.to("cuda", torch.bfloat16)
+
+        def residual(pi: Tensor) -> float:  # what V-Smooth leaves to quantise
+            vp = vc._gather(v, pi).float()
+            return float((vp - vc._expand_blocks(vc._block_means(vp), seq)).square().mean())
+
+        got = vc_cuda.kmeans_order(v, vc._seed_centroids(v), 6)
+        assert torch.equal(got.sort(-1).values, torch.arange(seq, device="cuda").expand_as(got))
+        assert torch.equal(got, vc_cuda.kmeans_order(v, vc._seed_centroids(v), 6))
+        assert residual(got) < 1.05 * residual(vc.value_permutation(v))
+        grouping = vc.ValueGrouping(every=1, kernel=True)
+        assert residual(grouping(v)) == residual(got)
+        assert residual(grouping(v)) < 1.05 * residual(got)  # two more iterations, warm
 
     def test_cuda_preparation_matches_torch(self) -> None:
         ops = _operands(1, 1024, 1024, 2, True, 1.0)

@@ -9,6 +9,8 @@ METHOD_NAMES = {
     "fp32": "Full precision",
     "bf16-control": "BF16 reference",
     "vc": "VC prototype",
+    "vc-cuda": "VC CUDA",
+    "vc-cuda-reuse": "VC CUDA, grouping reused",
     "fa2": "Dense FA2",
     "sparse-fa4": "Sparse FA4",
     "pisa-fa4": "PiSA (FA4)",

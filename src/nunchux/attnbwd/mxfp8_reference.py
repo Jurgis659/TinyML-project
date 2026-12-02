@@ -34,6 +34,7 @@ harness depends on these numerics: do not change them without re-verifying the k
 
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
@@ -121,8 +122,12 @@ _ste = ste
 # --------------------------------------------------------------------------
 
 
+@functools.cache
 def hadamard(hb: int, device: torch.device | str | None, dtype: torch.dtype) -> Tensor:
     """Normalized Sylvester Hadamard matrix of order ``hb``.
+
+    Cached per ``(hb, device, dtype)``: building it costs more than a small rotation. Callers
+    must not modify the result in place.
 
     Parameters
     ----------

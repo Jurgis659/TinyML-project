@@ -39,15 +39,21 @@ from torch import Tensor
 
 __all__ = [
     "LIB_ENV",
+    "Operands",
     "Prepared",
     "e4m3_decode",
     "e4m3_encode",
+    "forward_cuda",
+    "kmeans_order",
     "library_error",
     "library_path",
     "pow2",
     "load_library",
     "prepare",
     "prepare_cuda",
+    "prepare_gradient",
+    "prepare_operands",
+    "quantize_operands",
     "vc_cuda_backward",
 ]
 
@@ -148,6 +154,20 @@ class Prepared:
     @property
     def nk(self) -> int:  # noqa: D102
         return self.kq.shape[1] // ROWS
+
+
+@dataclass
+class Operands:
+    """Code tiles of the forward's operands: what the kernel reads that ``dO`` does not touch."""
+
+    kq: Tensor  # uint8 [BH, NK * 128, 128]
+    rq: Tensor  # uint8 [BH, NK * 128, 128]
+    qq: Tensor  # uint8 [BH, NQ * 128, 128]
+    ek: Tensor  # int8 [BH, NK]
+    er: Tensor  # int8 [BH, NK]
+    eq: Tensor  # int8 [BH, NQ]
+    rnorm: Tensor  # fp32 [BH, NK] largest row norm of R^ in the chunk
+    shape: tuple[int, int, int, int]  # B, H, Sq, Sk
 
 
 def _bh(x: Tensor) -> Tensor:
@@ -331,6 +351,46 @@ class _Args(ctypes.Structure):
     ]
 
 
+class _FwdArgs(ctypes.Structure):
+    """``NunchuxVcFwdArgs`` of ``kernels/include/nunchux_attnbwd/vc_bwd.h``."""
+
+    _fields_: ClassVar = [
+        *[
+            (name, ctypes.c_void_p)
+            for name in ("qq", "kq", "rq", "eq", "ek", "er", "mu", "rec", "out", "lse")
+        ],
+        *[(name, ctypes.c_int32) for name in ("B", "H", "Sq", "Sk")],
+        ("stream", ctypes.c_void_p),
+    ]
+
+
+class _ModelArgs(ctypes.Structure):
+    """``NunchuxVcModelArgs`` of ``kernels/include/nunchux_attnbwd/vc_bwd.h``."""
+
+    _fields_: ClassVar = [
+        *[
+            (name, ctypes.c_void_p)
+            for name in ("q", "k", "v", "pi", "mu", "kq", "rq", "qq", "ek", "er", "eq", "rnorm")
+        ],
+        ("fold", ctypes.c_float),
+        *[(name, ctypes.c_int32) for name in ("hb", "B", "H", "Sq", "Sk")],
+        ("stream", ctypes.c_void_p),
+    ]
+
+
+class _KmeansArgs(ctypes.Structure):
+    """``NunchuxVcKmeansArgs`` of ``kernels/include/nunchux_attnbwd/vc_bwd.h``."""
+
+    _fields_: ClassVar = [
+        *[
+            (name, ctypes.c_void_p)
+            for name in ("v", "cent", "label", "rank", "hist", "start", "pi")
+        ],
+        *[(name, ctypes.c_int32) for name in ("B", "H", "S", "K", "iters")],
+        ("stream", ctypes.c_void_p),
+    ]
+
+
 _LIB: ctypes.CDLL | None = None
 _LIB_ERROR: str | None = None
 _LOCK = threading.Lock()
@@ -362,8 +422,27 @@ def load_library() -> ctypes.CDLL:
                 ctypes.c_int,
             ]
             lib.nunchux_attnbwd_vc_cuda_bwd.restype = ctypes.c_int
+            lib.nunchux_attnbwd_vc_cuda_fwd.argtypes = [
+                ctypes.POINTER(_FwdArgs),
+                ctypes.c_char_p,
+                ctypes.c_int,
+            ]
+            lib.nunchux_attnbwd_vc_cuda_fwd.restype = ctypes.c_int
+            lib.nunchux_attnbwd_vc_cuda_prep_model.argtypes = [
+                ctypes.POINTER(_ModelArgs),
+                ctypes.c_char_p,
+                ctypes.c_int,
+            ]
+            lib.nunchux_attnbwd_vc_cuda_prep_model.restype = ctypes.c_int
+            lib.nunchux_attnbwd_vc_cuda_kmeans.argtypes = [
+                ctypes.POINTER(_KmeansArgs),
+                ctypes.c_char_p,
+                ctypes.c_int,
+            ]
+            lib.nunchux_attnbwd_vc_cuda_kmeans.restype = ctypes.c_int
             for fn in (
-                lib.nunchux_attnbwd_vc_cuda_prep_codes,
+                lib.nunchux_attnbwd_vc_cuda_prep_operands,
+                lib.nunchux_attnbwd_vc_cuda_prep_gradient,
                 lib.nunchux_attnbwd_vc_cuda_prep_records,
             ):
                 fn.argtypes = [ctypes.POINTER(_PrepArgs), ctypes.c_char_p, ctypes.c_int]
@@ -384,6 +463,229 @@ def library_error() -> str | None:
     return None
 
 
+def _call(fn: ctypes._CFuncPtr, args: ctypes.Structure) -> None:
+    err = ctypes.create_string_buffer(_ERR_LEN)
+    if fn(ctypes.byref(args), err, _ERR_LEN):
+        raise RuntimeError(err.value.decode(errors="replace"))
+
+
+def prepare_operands(qh: Tensor, kh: Tensor, rh: Tensor) -> Operands:
+    """Code tiles of ``Q^``, ``K^`` and ``R^``: the half of :func:`prepare` without ``dO``.
+
+    It depends only on the forward, so a forward forms it once and every backward of that
+    forward reuses it. Arguments as in :func:`prepare`.
+    """
+    lib = load_library()
+    src = _bf16(qh, kh, rh)
+    ops = _empty_operands(qh, kh)
+    args = _PrepArgs()
+    args.qh, args.kh, args.rh = (t.data_ptr() for t in src)
+    _bind(args, ops, qh.device)
+    _call(lib.nunchux_attnbwd_vc_cuda_prep_operands, args)
+    return ops
+
+
+def quantize_operands(
+    q: Tensor, k: Tensor, v: Tensor, pi: Tensor | None, *, scale: float, hb: int, smooth: bool
+) -> tuple[Operands, Tensor | None]:
+    """Code tiles and value block means straight from the model's ``q, k, v``, in three kernels.
+
+    The numbers of :func:`nunchux.attnbwd.vc._operands` followed by :func:`prepare_operands`,
+    without their intermediate tensors. A fp32 sum in another order can move a code by one.
+
+    Parameters
+    ----------
+    q, k, v : Tensor
+        ``[B, S, H, 128]`` bf16, in the model's order.
+    pi : Tensor or None
+        ``[B, H, Sk]`` int64, the value-guided order of K and V.
+    scale : float
+        Softmax scale, folded into ``Q^`` with ``log2(e)``.
+    hb : int
+        Hadamard block of the q / k rotation (0: none).
+    smooth : bool
+        Subtract the mean of every 128-row block of the ordered values.
+
+    Returns
+    -------
+    tuple[Operands, Tensor | None]
+        The code tiles and ``mu [B, NK, H, 128]`` bf16 (``None`` without ``smooth``).
+    """
+    lib = load_library()
+    src = _bf16(q, k, v)
+    ops = _empty_operands(q, k)
+    B, H, _, Sk = ops.shape
+    mu = (
+        torch.empty(B, math.ceil(Sk / ROWS), H, D, device=q.device, dtype=torch.bfloat16)
+        if smooth
+        else None
+    )
+    if pi is not None and (pi.shape != (B, H, Sk) or pi.dtype != torch.int64):
+        raise ValueError("vc_cuda: pi must be int64 [B, H, Sk]")
+    order = None if pi is None else pi.contiguous()
+    args = _ModelArgs()
+    args.q, args.k, args.v = (t.data_ptr() for t in src)
+    args.pi = None if order is None else order.data_ptr()
+    args.mu = None if mu is None else mu.data_ptr()
+    args.fold, args.hb = scale * LOG2E, hb
+    _bind(args, ops, q.device)
+    _call(lib.nunchux_attnbwd_vc_cuda_prep_model, args)
+    return ops, mu
+
+
+def kmeans_order(v: Tensor, cent: Tensor, iters: int) -> Tensor:
+    """``pi [B, H, S]``: the value rows of every head sorted by k-means label, on the GPU.
+
+    Parameters
+    ----------
+    v : Tensor
+        ``[B, S, H, 128]`` bf16.
+    cent : Tensor
+        ``[B * H, K, 128]`` fp32 contiguous: the centroids to start from, updated in place.
+    iters : int
+        Lloyd iterations.
+    """
+    lib = load_library()
+    (src,) = _bf16(v)
+    B, S, H, _ = v.shape
+    K = cent.shape[1]
+    if cent.shape != (B * H, K, D) or cent.dtype != torch.float32 or not cent.is_contiguous():
+        raise ValueError("vc_cuda: cent must be contiguous fp32 [B * H, K, 128]")
+
+    def ints(*shape: int) -> Tensor:
+        return torch.empty(shape, device=v.device, dtype=torch.int32)
+
+    work = {
+        "label": ints(B * H, S),
+        "rank": ints(B * H, S),
+        "hist": ints(B * H, math.ceil(S / ROWS), K),
+        "start": ints(B * H, K + 1),
+        "pi": torch.empty(B, H, S, device=v.device, dtype=torch.int64),
+    }
+    args = _KmeansArgs()
+    args.v, args.cent = src.data_ptr(), cent.data_ptr()
+    for name, tensor in work.items():
+        setattr(args, name, tensor.data_ptr())
+    args.B, args.H, args.S, args.K, args.iters = B, H, S, K, iters
+    args.stream = torch.cuda.current_stream(v.device).cuda_stream
+    _call(lib.nunchux_attnbwd_vc_cuda_kmeans, args)
+    return work["pi"]
+
+
+def _bf16(*tensors: Tensor) -> list[Tensor]:
+    if any(t.dtype != torch.bfloat16 for t in tensors):
+        raise ValueError("vc_cuda needs bf16 operands")
+    return [t.contiguous() for t in tensors]
+
+
+def _empty_operands(q: Tensor, k: Tensor) -> Operands:
+    B, Sq, H, _ = q.shape
+    Sk = k.shape[1]
+    nq, nk = math.ceil(Sq / ROWS), math.ceil(Sk / ROWS)
+    dev = q.device
+    return Operands(
+        kq=torch.empty(B * H, nk * ROWS, D, device=dev, dtype=torch.uint8),
+        rq=torch.empty(B * H, nk * ROWS, D, device=dev, dtype=torch.uint8),
+        qq=torch.empty(B * H, nq * ROWS, D, device=dev, dtype=torch.uint8),
+        ek=torch.empty(B * H, nk, device=dev, dtype=torch.int8),
+        er=torch.empty(B * H, nk, device=dev, dtype=torch.int8),
+        eq=torch.empty(B * H, nq, device=dev, dtype=torch.int8),
+        rnorm=torch.empty(B * H, nk, device=dev, dtype=torch.float32),
+        shape=(B, H, Sq, Sk),
+    )
+
+
+def _bind(args: ctypes.Structure, ops: Operands, device: torch.device) -> None:
+    """Point ``args`` at the tiles of ``ops``, its shape and the current stream."""
+    for name in ("kq", "rq", "qq", "ek", "er", "eq", "rnorm"):
+        setattr(args, name, getattr(ops, name).data_ptr())
+    args.B, args.H, args.Sq, args.Sk = ops.shape
+    args.stream = torch.cuda.current_stream(device).cuda_stream
+
+
+def forward_cuda(ops: Operands, mu: Tensor | None) -> tuple[Tensor, Tensor]:
+    """The VC forward on the FP8 tensor core: ``(out [B, Sq, H, 128] bf16, lse [B, H, Sq])``.
+
+    The numbers of :func:`nunchux.attnbwd.vc.forward_model` from the code tiles the backward
+    reads too: scores and ``W R^`` are E4M3 products, the bytes carry their ExpCast scale as
+    the block scale of the second one.
+
+    Parameters
+    ----------
+    ops : Operands
+        The code tiles of ``Q^``, ``K^`` and ``R^`` (:func:`prepare_operands`).
+    mu : Tensor or None
+        ``[B, NK, H, 128]`` bf16 value block means, or ``None``.
+    """
+    lib = load_library()
+    B, H, Sq, Sk = ops.shape
+    dev = ops.kq.device
+    nk = math.ceil(Sk / ROWS)
+    if mu is not None and (mu.dtype != torch.bfloat16 or mu.shape != (B, nk, H, D)):
+        raise ValueError(f"vc_cuda needs bf16 [B, NK, H, 128] block means, got {tuple(mu.shape)}")
+    mu = None if mu is None else mu.contiguous()
+    out = torch.empty(B, Sq, H, D, device=dev, dtype=torch.bfloat16)
+    lse = torch.empty(B, H, Sq, device=dev, dtype=torch.float32)
+    rec = torch.empty(B * H, nk, GROUP * D + 16, device=dev, dtype=torch.uint8)
+    args = _FwdArgs()
+    for name in ("qq", "kq", "rq", "eq", "ek", "er"):
+        setattr(args, name, getattr(ops, name).data_ptr())
+    args.mu = None if mu is None else mu.data_ptr()
+    args.rec, args.out, args.lse = rec.data_ptr(), out.data_ptr(), lse.data_ptr()
+    args.B, args.H, args.Sq, args.Sk = B, H, Sq, Sk
+    args.stream = torch.cuda.current_stream(dev).cuda_stream
+    _call(lib.nunchux_attnbwd_vc_cuda_fwd, args)
+    return out, lse
+
+
+def prepare_gradient(
+    ops: Operands, out: Tensor, dout: Tensor, lse: Tensor, mu: Tensor | None = None
+) -> Prepared:
+    """The per-backward half of :func:`prepare`: ``H^`` and the visiting records from ``dO``.
+
+    Under value smoothing the mean term ``mu_b . H^_i`` is one batched matmul between the
+    two launches.
+    """
+    lib = load_library()
+    B, H, Sq, Sk = ops.shape
+    nq, nk = math.ceil(Sq / ROWS), math.ceil(Sk / ROWS)
+    nb = 1 if mu is None else nk
+    dev = out.device
+    out, dout = out.contiguous(), dout.contiguous()
+    if out.dtype != torch.bfloat16 or dout.dtype != torch.bfloat16:
+        raise ValueError("vc_cuda needs bf16 operands")
+    lse = lse.reshape(B, H, Sq).float().contiguous()
+    f32 = lambda *shape: torch.empty(*shape, device=dev, dtype=torch.float32)  # noqa: E731
+    hq = torch.empty(B * H, nq * ROWS, D, device=dev, dtype=torch.uint8)
+    dterm, cb8, haux = f32(B * H, nq * ROWS), f32(B * H, nq * ROWS), f32(B * H, nq, 8)
+    hn = f32(B * H, nq * ROWS, D) if mu is not None else None
+    rec = torch.empty(B * H, nb, nq, 1056, device=dev, dtype=torch.uint8)
+    args = _PrepArgs()
+    args.out, args.dout, args.lse = out.data_ptr(), dout.data_ptr(), lse.data_ptr()
+    args.hq, args.dterm, args.cb8, args.haux = (t.data_ptr() for t in (hq, dterm, cb8, haux))
+    args.hn = hn.data_ptr() if hn is not None else None
+    args.rnorm, args.eq, args.rec = ops.rnorm.data_ptr(), ops.eq.data_ptr(), rec.data_ptr()
+    args.B, args.H, args.Sq, args.Sk, args.NB = B, H, Sq, Sk, nb
+    args.stream = torch.cuda.current_stream(dev).cuda_stream
+    _call(lib.nunchux_attnbwd_vc_cuda_prep_gradient, args)
+    if mu is not None:
+        muf = mu.permute(0, 2, 1, 3).reshape(B * H, nk, D).float()
+        mterm = torch.bmm(muf, hn[:, :Sq].transpose(1, 2)).contiguous()
+        args.mterm = mterm.data_ptr()
+    _call(lib.nunchux_attnbwd_vc_cuda_prep_records, args)
+    return Prepared(
+        kq=ops.kq,
+        rq=ops.rq,
+        qq=ops.qq,
+        hq=hq,
+        rec=rec,
+        ek=ops.ek,
+        er=ops.er,
+        shape=ops.shape,
+        nb=nb,
+    )
+
+
 def prepare_cuda(
     qh: Tensor,
     kh: Tensor,
@@ -395,69 +697,11 @@ def prepare_cuda(
 ) -> Prepared:
     """:func:`prepare` on the GPU (fp32), by the kernels of ``vc_bwd.cu``: same arguments, result.
 
-    The two agree element for element except where fp32 rounding of ``2^(n - LSE2)`` moves a
-    value of ``dO`` across a code boundary. Under value smoothing the mean term
-    ``mu_b . H^_i`` is one batched matmul between the two launches.
+    :func:`prepare_operands` then :func:`prepare_gradient`. The two agree with :func:`prepare`
+    element for element except where fp32 rounding of ``2^(n - LSE2)`` moves a value of ``dO``
+    across a code boundary.
     """
-    lib = load_library()
-    B, Sq, H, _ = qh.shape
-    Sk = kh.shape[1]
-    nq, nk = math.ceil(Sq / ROWS), math.ceil(Sk / ROWS)
-    nb = 1 if mu is None else nk
-    dev = qh.device
-    ops = [t.contiguous() for t in (qh, kh, rh, out, dout)]
-    if any(t.dtype != torch.bfloat16 for t in ops):
-        raise ValueError("vc_cuda needs bf16 operands")
-    lse = lse.reshape(B, H, Sq).float().contiguous()
-    u8 = lambda *shape: torch.empty(*shape, device=dev, dtype=torch.uint8)  # noqa: E731
-    f32 = lambda *shape: torch.empty(*shape, device=dev, dtype=torch.float32)  # noqa: E731
-    i8 = lambda *shape: torch.empty(*shape, device=dev, dtype=torch.int8)  # noqa: E731
-    kq, rq = u8(B * H, nk * ROWS, D), u8(B * H, nk * ROWS, D)
-    qq, hq = u8(B * H, nq * ROWS, D), u8(B * H, nq * ROWS, D)
-    ek, er, eq = i8(B * H, nk), i8(B * H, nk), i8(B * H, nq)
-    rnorm, dterm, cb8 = f32(B * H, nk), f32(B * H, nq * ROWS), f32(B * H, nq * ROWS)
-    haux = f32(B * H, nq, 8)
-    hn = f32(B * H, nq * ROWS, D) if mu is not None else None
-    rec = u8(B * H, nb, nq, 1056)
-    args = _PrepArgs()
-    args.qh, args.kh, args.rh, args.out, args.dout = (t.data_ptr() for t in ops)
-    args.lse = lse.data_ptr()
-    for name, t in (
-        ("kq", kq),
-        ("rq", rq),
-        ("qq", qq),
-        ("hq", hq),
-        ("ek", ek),
-        ("er", er),
-        ("eq", eq),
-    ):
-        setattr(args, name, t.data_ptr())
-    args.rnorm, args.dterm, args.cb8, args.haux = (t.data_ptr() for t in (rnorm, dterm, cb8, haux))
-    args.hn = hn.data_ptr() if hn is not None else None
-    args.rec = rec.data_ptr()
-    args.B, args.H, args.Sq, args.Sk, args.NB = B, H, Sq, Sk, nb
-    args.stream = torch.cuda.current_stream(dev).cuda_stream
-    err = ctypes.create_string_buffer(_ERR_LEN)
-    if lib.nunchux_attnbwd_vc_cuda_prep_codes(ctypes.byref(args), err, _ERR_LEN):
-        raise RuntimeError(err.value.decode(errors="replace"))
-    mterm = None
-    if mu is not None:
-        muf = mu.permute(0, 2, 1, 3).reshape(B * H, nk, D).float()
-        mterm = torch.bmm(muf, hn[:, :Sq].transpose(1, 2)).contiguous()
-        args.mterm = mterm.data_ptr()
-    if lib.nunchux_attnbwd_vc_cuda_prep_records(ctypes.byref(args), err, _ERR_LEN):
-        raise RuntimeError(err.value.decode(errors="replace"))
-    return Prepared(
-        kq=kq,
-        rq=rq,
-        qq=qq,
-        hq=hq,
-        rec=rec,
-        ek=ek,
-        er=er,
-        shape=(B, H, Sq, Sk),
-        nb=nb,
-    )
+    return prepare_gradient(prepare_operands(qh, kh, rh), out, dout, lse, mu)
 
 
 def launch(prep: Prepared, dtype: torch.dtype = torch.bfloat16) -> tuple[Tensor, Tensor, Tensor]:

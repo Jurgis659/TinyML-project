@@ -148,7 +148,9 @@ def main():
     parser.add_argument(
         "--model", type=Path, required=True, help="Local unmodified HF pipeline snapshot"
     )
-    parser.add_argument("--method", choices=("vc", "fa2", "sparse-fa4", "pisa-fa4"), required=True)
+    parser.add_argument(
+        "--method", choices=("vc", "vc-cuda", "fa2", "sparse-fa4", "pisa-fa4"), required=True
+    )
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--prompt-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
