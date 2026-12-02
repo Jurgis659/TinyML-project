@@ -497,6 +497,119 @@ function fits of `2x - 1`, `x^2 + x`, `sin(3x) + 0.5x`, `sin(2x) + cos(3x)`), ea
 against the loss curve of the exact fp32 gradient.
 `examples/regression_fit/run_pisa_cuda.py` prints the same as tables.
 
+## `vc_cuda`
+
+The backward of VC-Attention (arXiv 2609.15810: low-bit dense attention with value smoothing and
+the ExpCast probability byte) with every matrix product on the FP8 tensor core. Not a registered
+backend yet: `nunchux.attnbwd.vc.vc_attention` is the training wrapper,
+`backends/vc_cuda.py` the launcher, `kernels/tcgen05/vc_bwd.cu` the kernels (build with
+`scripts/build_vc_cuda.sh`), `backends/_vc_reference.py` the torch reference they are held to.
+
+Not to be confused with `pisa_cuda`: PiSA's "virtual chunks" are a sparse-attention device and
+have nothing to do with it.
+
+**What it differentiates.** The straight-through surrogate of the MXFP8 backward notes, "rule B":
+the softmax-shaped Jacobian at the byte-estimated probabilities the forward used, the row term
+from the forward's own output.
+
+| step | what | precision |
+| --- | --- | --- |
+| scores | `S2 = K^ Q^T` | E4M3 x E4M3, exact products, fp32 accumulation |
+| bytes | `byte = rne(8 (S2 - n) + 8 (7 - A) + 55.65)`, `W = E4M3(byte) 2^(A - 7)` | the forward's rounding grid; no exponential |
+| G | `R^ H^T + H^ . (mu - O)`, `H = dO 2^(n - LSE2)` | `dO` quantised once to E4M3; the mean and row terms use the same quantised `H^` |
+| dS | `E4M3(W G)` | one power-of-two scale per 32 keys x 32 queries |
+| dV, dK, dQ | `W^T H^`, `dS Q^`, `dS^T K^` | block-scaled FP8 products |
+
+`n = ceil(LSE2)` per query, `A` the ceiling of the largest `S2 - n` in a 32 x 32 block. The block
+mean of V-Smooth enters `G` only (`dv = W^T dO` does not see it); the permutation is applied
+outside.
+
+**How it fits the tensor core.** Block scales run along a product's contraction axis, so the
+forward's per-token-per-32-channel scales cannot serve `dK`, `dQ` or `dV`. E4M3 has 15 binades of
+normal range, so each operand is re-referenced to one exponent per 128-row tile (per 32 rows for
+`dO`), which changes no value within 2^14 of its tile's largest. One tile image then serves as `X`
+and, read MN-major, as `X^T`: measured exact on this GPU for both FP8 kinds, also with A from
+tensor memory. One program per 128 keys visits every query tile once; `dq` goes to an fp32
+accumulator by TMA reduce-add (not bit-reproducible, `dk` and `dv` are).
+
+### Timing
+
+B300, GPU time in microseconds (sum of the kernels a call launches, CUPTI, median of 15), the
+same decoded operands for both. FA4 is its dense bf16 backward. "prep" turns the forward's decoded
+bf16 operands into the kernel's code tiles (`vc_prep_*`).
+
+| B | S | H | FA4 dense bf16 | VC kernel | VC prep + kernel | with block means |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 4096 | 8 | 143 | 126 | 179 | 206 |
+| 1 | 8192 | 8 | 511 | 452 | 541 | 607 |
+| 1 | 4224 | 24 | 441 | 380 | 508 | 592 |
+| 2 | 4224 | 24 | 847 | 703 | 938 | 1131 |
+
+The kernel is 1.12 to 1.20 times faster than FA4; with the preparation it is 6 to 25% slower.
+The preparation is a memory pass over five bf16 tensors; a forward that hands over its E4M3 codes
+(or quantises with tile-level exponents) removes most of it. The block-mean term is a batched
+matmul in torch between two launches and belongs in a tensor-core kernel.
+
+For reference: the bf16 `pisa_cuda` single-pass kernel run dense takes 217 / 720 / 641 / 1181 on
+the same shapes, and an FP8 128 x 128 x 128 product costs 0.144 us here against 0.28 for bf16.
+
+### Where the time goes
+
+Per item (128 keys x 128 queries), from the SM's cycle counter (`-DVC_PROF`), S = 8192, H = 8:
+about 3050 cycles, 2.1 us.
+
+| role | busy | waits |
+| --- | --- | --- |
+| issue scores, dP (stream 0) | 760 | 2260 |
+| issue dq, dv, dk (stream 1) | 1500 | 1570 |
+| compute: bytes 890, dS 900 | 1790 | 1300 |
+| hand-off of dQ | 2360 | 820 |
+
+The tensor core would do the item's 20 product steps in about 1060 cycles. The program runs at a
+third of that because an issue is expensive for the issuing thread: the assembler lowers each
+`tcgen05.mma` / `tcgen05.cp` of a single-thread issuer to about 15 instructions (an election, a
+vote and register moves into the uniform datapath), 60 to 85 cycles apiece. The internal forward
+kernel avoids this with hand-written assembly for its issue loop; that is the next step here, with
+a leaner dQ hand-off after it.
+
+Measured on the way (all kept): bytes in tensor memory instead of shared memory (frees a load
+stage), scale zones time-shared with the dP region, `dq` routed through the score region so the
+next scores and dP never wait behind an item's gradient products, two issuing warps (+7%), packed
+fp32x2 arithmetic, three load stages (two stall on tile loads, 13%).
+
+### Accuracy
+
+Kernel against its torch reference on the same prepared operands: identical after the bf16 store
+in 99.99 to 100% of the elements (the rest are scores or products one fp32 ulp apart at a code
+boundary). `tests/attnbwd/backends/test_vc_cuda.py`.
+
+Gradients of one call on the regressor's operands (`examples/regression_fit/run_vc.py`,
+`[2, 1024, 2, 128]`), relative L2 / cosine:
+
+| pair | dq | dk | dv |
+| --- | --- | --- | --- |
+| kernel vs the same rule without the backward's quantisation | 0.028 / 0.9996 | 0.040 / 0.9992 | 0.027 / 0.9996 |
+| kernel vs the surrogate's own gradient (rule A, autograd) | 0.030 / 0.9996 | 0.045 / 0.9990 | 0.027 / 0.9996 |
+| surrogate vs exact fp32 attention (what the low-bit forward costs) | 0.007 / 1.0000 | 0.034 / 0.9994 | 0.020 / 0.9998 |
+| kernel vs exact fp32 attention | 0.030 / 0.9996 | 0.056 / 0.9984 | 0.033 / 0.9994 |
+
+Function fits, 300 Adam steps, held-out R^2 of the worst batch row: on the line, the quadratic,
+`sin(x)`, two trigonometric targets and eight seeded random targets (Fourier series, a cubic,
+tanh networks, piecewise-linear) the kernel reaches 0.9975 to 0.9999, within 0.0002 of exact fp32
+attention, of the surrogate's autograd gradient and of the unquantised rule on every target.
+
+Limits to know:
+
+- A value more than 2^14 below the largest of its tile (operands) or of its 32 x 32 block (bytes,
+  dS) loses mantissa bits or flushes to zero. Rows of `dO` that small against their 32-row group
+  get an inexact `dq`.
+- The forward behind the wrapper is a torch model (`nunchux.attnbwd.vc.forward_model`): ExpCast
+  with the internal kernel's byte rule and V-Smooth as the paper describes it. No forward kernel
+  with V-Smooth is on this host. The internal MXFP8 kernel sums its row in E4M3 pairs (`QADD4`),
+  which moves its output 0.1 to 0.3% from the model; rule B then leaves the rows of dS summing to
+  that much instead of zero.
+- Square and rectangular, non-causal, D = 128.
+
 ## `cuda`
 
 The in-repo extension's backend. In v1 it reports "full CUDA attention backward not
