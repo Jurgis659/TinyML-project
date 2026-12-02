@@ -5,11 +5,10 @@ import hashlib
 import json
 import os
 import re
-from tempfile import TemporaryDirectory
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import modal
-
 
 MODEL_VOLUME = "tinyml-jurgis-qwen-image-weights"
 RESULT_VOLUME = "tinyml-jurgis-proposal-results"
@@ -29,6 +28,7 @@ RESULTS = Path("/results")
 REPO = HERE.parent
 REMOTE_REPO = Path("/repo")
 
+
 def source_inputs():
     files = list((REPO / "src/nunchux/attnbwd").rglob("*.py"))
     for name in ("study_evaluation", "qwen_image", "qwen_study_inputs"):
@@ -39,7 +39,7 @@ def source_inputs():
     files.extend((REPO / "tests").glob("_pisa_gate.py"))
     files.extend(REPO / "examples/regression_fit" / f for f in ("common.py", "run_pisa_cuda.py"))
     files.append(HERE / "one_image/pisa_image.py")
-    return sorted(set(file for file in files if file.exists() and not file.is_symlink()))
+    return sorted({file for file in files if file.exists() and not file.is_symlink()})
 
 
 def experiment_image(scratch, qwen, cuda_single=False):
@@ -49,12 +49,19 @@ def experiment_image(scratch, qwen, cuda_single=False):
     if qwen:
         from one_image.cuda_runtime import QWEN_PACKAGES, TORCH_WHEEL
 
-        image = image.uv_pip_install(f"torch @ {TORCH_WHEEL}", *QWEN_PACKAGES, extra_options="--only-binary=:all:")
+        image = image.uv_pip_install(
+            f"torch @ {TORCH_WHEEL}", *QWEN_PACKAGES, extra_options="--only-binary=:all:"
+        )
     if cuda_single:
-        inputs = ("kernels/include/nunchux_attnbwd/pisa_bwd.h", "kernels/tcgen05/pisa_bwd.cu",
-                  "scripts/build_pisa_cuda.sh")
+        inputs = (
+            "kernels/include/nunchux_attnbwd/pisa_bwd.h",
+            "kernels/tcgen05/pisa_bwd.cu",
+            "scripts/build_pisa_cuda.sh",
+        )
         for relative in inputs:
-            image = image.add_local_file(REPO / relative, "/opt/native-pisa/" + relative, copy=True)
+            image = image.add_local_file(
+                REPO / relative, "/opt/native-pisa/" + relative, copy=True
+            )
         image = image.run_commands(
             "cd /opt/native-pisa && LIBRARY_PATH=/usr/local/cuda/lib64/stubs bash scripts/build_pisa_cuda.sh"
             " /opt/native-pisa/libpisa.so"
@@ -86,12 +93,26 @@ def run_experiment(run_id, entry, argv, checksums):
     volume = modal.Volume.from_name(RESULT_VOLUME)
     for relative, expected in checksums.items():
         assert hashlib.sha256((REMOTE_REPO / relative).read_bytes()).hexdigest() == expected
-    devices = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"], text=True,
-    ).strip().splitlines()
+    devices = (
+        subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,driver_version,memory.total",
+                "--format=csv,noheader",
+            ],
+            text=True,
+        )
+        .strip()
+        .splitlines()
+    )
     assert len(devices) == 1 and "B200" in devices[0]
-    env = {**os.environ, "PYTHONPATH": "/repo:/repo/src:/repo/benchmarks:/repo/tests", "HF_HUB_OFFLINE": "1",
-           "TRANSFORMERS_OFFLINE": "1", "PYTHONUNBUFFERED": "1"}
+    env = {
+        **os.environ,
+        "PYTHONPATH": "/repo:/repo/src:/repo/benchmarks:/repo/tests",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "PYTHONUNBUFFERED": "1",
+    }
     if "pisa-single" in argv:
         env["NUNCHUX_ATTNBWD_PISA_CUDA_LIB"] = "/opt/native-pisa/libpisa.so"
     if entry.startswith("benchmarks/study_evaluation/"):
@@ -99,29 +120,59 @@ def run_experiment(run_id, entry, argv, checksums):
     else:
         command = [sys.executable, str(REMOTE_REPO / entry), *argv]
     versions = {}
-    for dist in ("torch", "triton", "flash-attn-4", "diffusers", "transformers", "peft", "torchvision"):
+    for dist in (
+        "torch",
+        "triton",
+        "flash-attn-4",
+        "diffusers",
+        "transformers",
+        "peft",
+        "torchvision",
+    ):
         try:
             versions[dist] = importlib.metadata.version(dist)
         except importlib.metadata.PackageNotFoundError:
             pass
-    receipt = {"entry": entry, "args": argv, "run_id": run_id, "source_sha256": checksums,
-               "gpu": devices, "python": platform.python_version(), "packages": versions,
-               "started_unix": time.time(), "status": "running"}
+    receipt = {
+        "entry": entry,
+        "args": argv,
+        "run_id": run_id,
+        "source_sha256": checksums,
+        "gpu": devices,
+        "python": platform.python_version(),
+        "packages": versions,
+        "started_unix": time.time(),
+        "status": "running",
+    }
     receipt_path = result / "execution.json"
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
     volume.commit()
-    with (result / "stdout.log").open("w", buffering=1) as log, subprocess.Popen(
-        command, cwd=REMOTE_REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    ) as process:
+    with (
+        (result / "stdout.log").open("w", buffering=1) as log,
+        subprocess.Popen(
+            command,
+            cwd=REMOTE_REPO,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        ) as process,
+    ):
         for line in process.stdout:
             print(line, end="", flush=True)
             log.write(line)
         exit_code = process.wait()
-    receipt.update(status="completed" if exit_code == 0 else "failed", exit_code=exit_code, finished_unix=time.time())
+    receipt.update(
+        status="completed" if exit_code == 0 else "failed",
+        exit_code=exit_code,
+        finished_unix=time.time(),
+    )
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
     volume.commit()
     if exit_code:
-        raise RuntimeError(f"{entry} failed with exit {exit_code}. See {RESULT_VOLUME}/{run_id}/stdout.log")
+        raise RuntimeError(
+            f"{entry} failed with exit {exit_code}. See {RESULT_VOLUME}/{run_id}/stdout.log"
+        )
     return receipt
 
 
@@ -152,7 +203,11 @@ def gpu_task(args):
     import modal_proposal as remote
 
     entry = Path(args.entry)
-    if entry.is_absolute() or ".." in entry.parts or entry not in {p.relative_to(REPO) for p in source_inputs()}:
+    if (
+        entry.is_absolute()
+        or ".." in entry.parts
+        or entry not in {p.relative_to(REPO) for p in source_inputs()}
+    ):
         raise ValueError(f"Entry is not one of the approved project sources: {entry}")
     if not 60 <= args.timeout_seconds <= 7200:
         raise ValueError("GPU runtime timeout must be between 60 and 7,200 seconds")
@@ -162,12 +217,24 @@ def gpu_task(args):
         image, hashes = experiment_image(Path(scratch), qwen, "pisa-single" in argv)
         volumes = {str(RESULTS): modal.Volume.from_name(RESULT_VOLUME, create_if_missing=True)}
         if qwen:
-            volumes["/models"] = modal.Volume.from_name(MODEL_VOLUME).with_mount_options(read_only=True)
+            volumes["/models"] = modal.Volume.from_name(MODEL_VOLUME).with_mount_options(
+                read_only=True
+            )
         app = modal.App("tinyml-proposal-experiments")
         ram_mb = 131072 if qwen else 32768
-        fn = app.function(image=image, gpu="B200", cpu=(16, 16), memory=(ram_mb, ram_mb),
-                          volumes=volumes, timeout=args.timeout_seconds, startup_timeout=300, max_containers=1,
-                          scaledown_window=5, retries=0, include_source=False)(remote.run_experiment)
+        fn = app.function(
+            image=image,
+            gpu="B200",
+            cpu=(16, 16),
+            memory=(ram_mb, ram_mb),
+            volumes=volumes,
+            timeout=args.timeout_seconds,
+            startup_timeout=300,
+            max_containers=1,
+            scaledown_window=5,
+            retries=0,
+            include_source=False,
+        )(remote.run_experiment)
         print(f"Evidence: {RESULT_VOLUME}/{args.run_id}", flush=True)
         with modal.enable_output(), app.run(environment_name="main"):
             receipt = fn.remote(args.run_id, str(entry), argv, hashes)
@@ -176,11 +243,12 @@ def gpu_task(args):
         retrieve(args.run_id, args.local_results, False)
 
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    cache = sub.add_parser("cache-model", help="Download and verify the public pinned weights on CPU")
+    cache = sub.add_parser(
+        "cache-model", help="Download and verify the public pinned weights on CPU"
+    )
     cache.add_argument("--receipt", type=Path, required=True)
     experiment = sub.add_parser("experiment", help="Run a study script on one B200")
     experiment.add_argument("--entry", required=True)
@@ -188,38 +256,56 @@ def main():
     experiment.add_argument("--timeout-seconds", type=int, default=900)
     experiment.add_argument("--qwen-dependencies", action="store_true")
     experiment.add_argument("--local-results", type=Path)
-    experiment.add_argument("args", nargs=argparse.REMAINDER, help="Separate script arguments using --")
+    experiment.add_argument(
+        "args", nargs=argparse.REMAINDER, help="Separate script arguments using --"
+    )
     recover = sub.add_parser("retrieve", help="Download files from a committed results directory")
     recover.add_argument("--run-id", required=True)
     recover.add_argument("--output", type=Path, required=True)
-    recover.add_argument("--include-weights", action="store_true", help="Include checkpoints and activation tensors")
+    recover.add_argument(
+        "--include-weights", action="store_true", help="Include checkpoints and activation tensors"
+    )
     args = parser.parse_args()
-    if args.action != "cache-model" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", args.run_id):
+    if args.action != "cache-model" and not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", args.run_id
+    ):
         parser.error("Use a simple new run ID (letters, digits, period, underscore, hyphen)")
 
     if not os.environ.get("MODAL_PROFILE"):
         parser.error("Set MODAL_PROFILE to the workspace to bill")
     import modal_proposal as remote
+
     if args.action == "experiment":
         gpu_task(args)
     elif args.action == "retrieve":
         retrieve(args.run_id, args.output, args.include_weights)
     elif args.action == "cache-model":
-        image = (modal.Image.debian_slim(python_version="3.12")
-                 .uv_pip_install("huggingface-hub==2.5.0", "hf-xet==1.8.0")
-                 .add_local_file(HERE / "qwen_image/snapshot.py", "/root/qwen_snapshot.py")
-                 .add_local_file(HERE / "modal_proposal.py", "/root/modal_proposal.py"))
-        app = modal.App("tinyml-qwen-model-cache")
-        task = app.function(image=image, cpu=(8, 8), memory=(32768, 32768), timeout=1800, startup_timeout=240,
-                            scaledown_window=5, max_containers=1, retries=0, include_source=False,
-                            volumes={"/models": modal.Volume.from_name(MODEL_VOLUME, create_if_missing=True)})(
-            remote.cache_model
+        image = (
+            modal.Image.debian_slim(python_version="3.12")
+            .uv_pip_install("huggingface-hub==2.5.0", "hf-xet==1.8.0")
+            .add_local_file(HERE / "qwen_image/snapshot.py", "/root/qwen_snapshot.py")
+            .add_local_file(HERE / "modal_proposal.py", "/root/modal_proposal.py")
         )
+        app = modal.App("tinyml-qwen-model-cache")
+        task = app.function(
+            image=image,
+            cpu=(8, 8),
+            memory=(32768, 32768),
+            timeout=1800,
+            startup_timeout=240,
+            scaledown_window=5,
+            max_containers=1,
+            retries=0,
+            include_source=False,
+            volumes={"/models": modal.Volume.from_name(MODEL_VOLUME, create_if_missing=True)},
+        )(remote.cache_model)
         with modal.enable_output(), app.run(environment_name="main"):
             receipt = task.remote()
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         args.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
-        print(f"Verified {len(receipt['files'])} files, {receipt['bytes']:,} bytes, at {receipt['revision']}")
+        print(
+            f"Verified {len(receipt['files'])} files, {receipt['bytes']:,} bytes, at {receipt['revision']}"
+        )
 
 
 if __name__ == "__main__":

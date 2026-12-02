@@ -2,6 +2,7 @@ import math
 
 import torch
 from _pisa_gate import gate_kept
+
 from nunchux.attnbwd.backends._pisa_reference import pisa_forward
 from nunchux.attnbwd.backends.pisa_cuda import pisa_cuda_backward
 
@@ -24,8 +25,16 @@ class SinglePassPiSA(torch.autograd.Function):
     def backward(ctx, output_gradient):
         query, key, value, output, lse, kept = ctx.saved_tensors
         return pisa_cuda_backward(
-            query, key, value, output, output_gradient.contiguous(), lse, kept,
-            scale=SCALE, order=ORDER, single_pass=True,
+            query,
+            key,
+            value,
+            output,
+            output_gradient.contiguous(),
+            lse,
+            kept,
+            scale=SCALE,
+            order=ORDER,
+            single_pass=True,
         )
 
 
@@ -45,8 +54,10 @@ def pisa_attention(query, key, value):
 if __name__ == "__main__":
     torch.manual_seed(22026)
     shape = (1, 512, 2, HEAD_WIDTH)
-    query, key, value = [torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-                         for _ in range(3)]
+    query, key, value = [
+        torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for _ in range(3)
+    ]
     upstream = torch.randn_like(query)
     output = pisa_attention(query, key, value)
     measured = torch.autograd.grad(output, (query, key, value), upstream)
@@ -56,7 +67,7 @@ if __name__ == "__main__":
     reference, _ = pisa_forward(*reference_inputs, kept, SCALE, ORDER)
     assert torch.equal(output, reference.to(torch.bfloat16))
     expected = torch.autograd.grad(reference, reference_inputs, upstream.float())
-    for name, actual, oracle in zip(("dQ", "dK", "dV"), measured, expected):
+    for name, actual, oracle in zip(("dQ", "dK", "dV"), measured, expected, strict=True):
         relative_l2 = (actual.float() - oracle).norm() / oracle.norm()
         print(f"{name} relative L2 error against fp32 autograd: {relative_l2.item():.6f}")
         assert relative_l2.item() < 0.02

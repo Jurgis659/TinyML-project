@@ -4,14 +4,13 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import modal
-
 
 APP_NAME = "tinyml-jurgis-b200-scaling"
 VOLUME_NAME = "tinyml-jurgis-b200-scaling-results"
@@ -43,18 +42,31 @@ PISA_INPUTS = (
 
 def prepare_pisa_archive(existing, scratch):
     if existing:
-        assert hashlib.sha256(existing.read_bytes()).hexdigest() == PISA_SHA256, "Unexpected PiSA archive"
+        assert hashlib.sha256(existing.read_bytes()).hexdigest() == PISA_SHA256, (
+            "Unexpected PiSA archive"
+        )
         return existing
     repo = HERE.parents[1]
     paths = subprocess.check_output(
-        ["git", "ls-tree", "-r", "--name-only", PISA_COMMIT, "--", *PISA_INPUTS], cwd=repo, text=True,
+        ["git", "ls-tree", "-r", "--name-only", PISA_COMMIT, "--", *PISA_INPUTS],
+        cwd=repo,
+        text=True,
     ).splitlines()
     assert set(paths) == set(PISA_INPUTS), "Pinned commit lacks a required file"
     archive = Path(scratch) / "pisa-613e89a.tar.gz"
     subprocess.run(
-        ["git", "archive", "--format=tar.gz", "--prefix=pisa-613e89a/", f"--output={archive}",
-         PISA_COMMIT, "--", *PISA_INPUTS],
-        cwd=repo, check=True,
+        [
+            "git",
+            "archive",
+            "--format=tar.gz",
+            "--prefix=pisa-613e89a/",
+            f"--output={archive}",
+            PISA_COMMIT,
+            "--",
+            *PISA_INPUTS,
+        ],
+        cwd=repo,
+        check=True,
     )
     return archive
 
@@ -64,12 +76,13 @@ def benchmark_image(pisa_archive):
 
     image = cuda_fa4_image()
     if pisa_archive:
-        image = (
-            image.add_local_file(pisa_archive, "/tmp/pisa-613e89a.tar.gz", copy=True)
-            .run_commands(
-                "mkdir -p /opt/team && tar -xzf /tmp/pisa-613e89a.tar.gz --strip-components=1 -C /opt/team"
-                " && cd /opt/team && LIBRARY_PATH=/usr/local/cuda/lib64/stubs bash scripts/build_pisa_cuda.sh"
-            )
+        image = image.add_local_file(
+            pisa_archive,
+            "/tmp/pisa-613e89a.tar.gz",  # noqa: S108
+            copy=True,
+        ).run_commands(
+            "mkdir -p /opt/team && tar -xzf /tmp/pisa-613e89a.tar.gz --strip-components=1 -C /opt/team"
+            " && cd /opt/team && LIBRARY_PATH=/usr/local/cuda/lib64/stubs bash scripts/build_pisa_cuda.sh"
         )
     names = ["fit.py", "scaling.py", "target.png"]
     if pisa_archive:
@@ -94,7 +107,9 @@ def measure(run_id, allocated, methods, workers, steps):
     def checked_command(command, label):
         log_path = out / f"{label}.log"
         with log_path.open("w") as log:
-            proc = subprocess.run(command, cwd="/opt/one_image", env=env, stdout=log, stderr=subprocess.STDOUT)
+            proc = subprocess.run(
+                command, cwd="/opt/one_image", env=env, stdout=log, stderr=subprocess.STDOUT
+            )
         volume.commit()
         if proc.returncode:
             raise RuntimeError(f"{label} exited {proc.returncode}: {log_path.read_text()[-4500:]}")
@@ -106,9 +121,21 @@ def measure(run_id, allocated, methods, workers, steps):
             label = f"{method}-{workers_count}"
             result_path = out / f"{label}.json"
             checked_command(
-                [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
-                 f"--nproc-per-node={workers_count}", "scaling.py", "--backend", method,
-                 "--steps", str(steps), "--output", str(result_path)],
+                [
+                    sys.executable,
+                    "-m",
+                    "torch.distributed.run",
+                    "--standalone",
+                    "--nnodes=1",
+                    f"--nproc-per-node={workers_count}",
+                    "scaling.py",
+                    "--backend",
+                    method,
+                    "--steps",
+                    str(steps),
+                    "--output",
+                    str(result_path),
+                ],
                 label,
             )
             result = json.loads(result_path.read_text())
@@ -118,7 +145,9 @@ def measure(run_id, allocated, methods, workers, steps):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allocated", type=int, choices=(1, 2, 4, 8), default=8)
-    parser.add_argument("--workers", type=int, nargs="+", choices=(1, 2, 4, 8), default=[1, 2, 4, 8])
+    parser.add_argument(
+        "--workers", type=int, nargs="+", choices=(1, 2, 4, 8), default=[1, 2, 4, 8]
+    )
     parser.add_argument("--methods", nargs="+", choices=("fa4", "pisa-single"), default=["fa4"])
     parser.add_argument("--pisa-archive", type=Path)
     parser.add_argument("--steps", type=int, default=1000)
@@ -127,36 +156,66 @@ def main():
     parser.add_argument("--environment", default="main")
     args = parser.parse_args()
     assert 1 <= args.steps <= 1000 and max(args.workers) <= args.allocated
-    assert len(set(args.workers)) == len(args.workers) and len(set(args.methods)) == len(args.methods)
-    assert not args.pisa_archive or "pisa-single" in args.methods, "PiSA archive requires PiSA mode"
+    assert len(set(args.workers)) == len(args.workers) and len(set(args.methods)) == len(
+        args.methods
+    )
+    assert not args.pisa_archive or "pisa-single" in args.methods, (
+        "PiSA archive requires PiSA mode"
+    )
     assert 60 <= args.timeout_seconds <= MAX_RUNTIME
     args.output.mkdir(parents=True, exist_ok=False)
     run_id = uuid4().hex
-    (args.output / "run.json").write_text(json.dumps({"run_id": run_id, "volume": VOLUME_NAME, "allocated": args.allocated,
-                                                      "workers": args.workers, "methods": args.methods, "steps": args.steps},
-                                                     indent=2) + "\n")
+    (args.output / "run.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "volume": VOLUME_NAME,
+                "allocated": args.allocated,
+                "workers": args.workers,
+                "methods": args.methods,
+                "steps": args.steps,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
     # Import the stable name so Modal loads this explicitly mounted module by name on the remote 3.12 interpreter.
     import modal_scaling as remote_module
 
     with TemporaryDirectory(prefix="tinyml-modal-inputs-") as scratch:
-        archive = prepare_pisa_archive(args.pisa_archive, scratch) if "pisa-single" in args.methods else None
+        archive = (
+            prepare_pisa_archive(args.pisa_archive, scratch)
+            if "pisa-single" in args.methods
+            else None
+        )
         run_remote(args, run_id, remote_module, archive)
 
 
 def run_remote(args, run_id, remote_module, archive):
     app = modal.App(APP_NAME)
     fn = app.function(
-        image=benchmark_image(archive), gpu=f"B200:{args.allocated}", cpu=(16, 16), memory=(65536, 65536),
+        image=benchmark_image(archive),
+        gpu=f"B200:{args.allocated}",
+        cpu=(16, 16),
+        memory=(65536, 65536),
         volumes={"/evidence": modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)},
-        timeout=args.timeout_seconds, startup_timeout=600, max_containers=1, scaledown_window=30,
+        timeout=args.timeout_seconds,
+        startup_timeout=600,
+        max_containers=1,
+        scaledown_window=30,
         include_source=False,
     )(remote_module.measure)
     print(f"Run {run_id}; recover cloud results from {VOLUME_NAME}/{run_id}", flush=True)
     with modal.enable_output(), app.run(environment_name=args.environment):
-        for packet in fn.remote_gen(run_id, args.allocated, args.methods, args.workers, args.steps):
+        for packet in fn.remote_gen(
+            run_id, args.allocated, args.methods, args.workers, args.steps
+        ):
             file = args.output / (packet["label"] + ".json")
             file.write_text(json.dumps(packet, indent=2, allow_nan=False) + "\n")
-            print(f"{packet['label']} {packet['result']['milliseconds_per_step']:.3f} ms/step", flush=True)
+            print(
+                f"{packet['label']} {packet['result']['milliseconds_per_step']:.3f} ms/step",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

@@ -4,7 +4,17 @@ import time
 import torch
 from torch.nn import functional as F
 
-from examples.regression_fit.common import AttnRegressor, Config, EXTRA_TASKS, TASKS, draw_x, fit_stats, make_problem, target
+from examples.regression_fit.common import (
+    EXTRA_TASKS,
+    TASKS,
+    AttnRegressor,
+    Config,
+    draw_x,
+    fit_stats,
+    make_problem,
+    target,
+)
+
 from .methods import attention, synchronize
 
 TASK_NAMES = {**TASKS, **EXTRA_TASKS}
@@ -64,10 +74,23 @@ def fit(method, task, density, args, device):
         x_eval, y_eval = problem["x_eval"], problem["y_eval"]
         prediction = model(x_eval, fn)
         assert torch.isfinite(prediction).all()
-    return {"task": task, "formula": TASK_NAMES[task], "steps": cfg.steps, "seed": cfg.seed,
-            "warmup_without_updates": args.warmup, "initial_parameters_sha256": model_hash,
-            "batch": cfg.batch, "sequence_length": cfg.seq, "heads": cfg.heads, "head_dim": cfg.head_dim,
-            "optimizer": "Adam", "lr": cfg.lr, "full_step_ms_mean": elapsed * 1000 / cfg.steps,
-            "losses": losses.cpu().tolist(), "held_out": fit_stats(prediction, x_eval, y_eval),
-            "x_eval": x_eval.flatten().cpu().tolist(), "target_eval": y_eval.flatten().cpu().tolist(),
-            "pred_eval": prediction.flatten().cpu().tolist()}
+    return {
+        "task": task,
+        "formula": TASK_NAMES[task],
+        "steps": cfg.steps,
+        "seed": cfg.seed,
+        "warmup_without_updates": args.warmup,
+        "initial_parameters_sha256": model_hash,
+        "batch": cfg.batch,
+        "sequence_length": cfg.seq,
+        "heads": cfg.heads,
+        "head_dim": cfg.head_dim,
+        "optimizer": "Adam",
+        "lr": cfg.lr,
+        "full_step_ms_mean": elapsed * 1000 / cfg.steps,
+        "losses": losses.cpu().tolist(),
+        "held_out": fit_stats(prediction, x_eval, y_eval),
+        "x_eval": x_eval.flatten().cpu().tolist(),
+        "target_eval": y_eval.flatten().cpu().tolist(),
+        "pred_eval": prediction.flatten().cpu().tolist(),
+    }

@@ -5,11 +5,10 @@ import math
 import torch
 
 from nunchux.attnbwd.backends import _pisa_reference as ref
-from nunchux.attnbwd.backends.fa4 import FA4Backend, KV_BLOCK, Q_BLOCK, pad_rows
+from nunchux.attnbwd.backends.fa4 import KV_BLOCK, Q_BLOCK, FA4Backend, pad_rows
 from nunchux.attnbwd.backends.pisa import PisaBackend, kept_to_block_mask
 from nunchux.attnbwd.backends.pisa_gate_torch import gate_kept
 from nunchux.attnbwd.spec import AttnSpec
-
 
 METHODS = ("fa2", "sparse-fa4", "pisa-fa4")
 
@@ -32,7 +31,11 @@ def _merge_virtual_chunks(q, k, v, exact, exact_lse, block_mask, scale):
     output += (scale / seq) * virtual_mass.sum(-1, keepdim=True) * (query @ covariance)
     # The team's FA4 composite backward receives sums of V, and its aggregate
     # covariance in BHDD layout. It divides the sums by the real chunk lengths.
-    stats = (key_mean, value_mean * lengths.view(1, 1, -1, 1), covariance.reshape(batch * heads, width, width))
+    stats = (
+        key_mean,
+        value_mean * lengths.view(1, 1, -1, 1),
+        covariance.reshape(batch * heads, width, width),
+    )
     return output.transpose(1, 2).to(q.dtype).contiguous(), merged_lse, stats
 
 
@@ -49,7 +52,9 @@ class _SparseOrPiecewise(torch.autograd.Function):
         output, lse = exact[:, :seq].contiguous(), exact_lse[..., :seq].contiguous()
         stats = ()
         if method == "pisa-fa4":
-            output, lse, stats = _merge_virtual_chunks(q, k, v, output, lse, mask, spec.effective_scale)
+            output, lse, stats = _merge_virtual_chunks(
+                q, k, v, output, lse, mask, spec.effective_scale
+            )
         ctx.method, ctx.spec = method, spec
         ctx.save_for_backward(q, k, v, output, lse, kept, *stats)
         return output
@@ -59,18 +64,36 @@ class _SparseOrPiecewise(torch.autograd.Function):
         q, k, v, output, lse, kept, *stats = ctx.saved_tensors
         if ctx.method == "pisa-fa4":
             gradients = PisaBackend().backward(
-                ctx.spec, q, k, v, output, grad_output, lse, kept=kept, order=2, chunk_stats=tuple(stats), engine="fa4"
+                ctx.spec,
+                q,
+                k,
+                v,
+                output,
+                grad_output,
+                lse,
+                kept=kept,
+                order=2,
+                chunk_stats=tuple(stats),
+                engine="fa4",
             )
         else:
-            mask = kept_to_block_mask(kept, q.shape[0], q.shape[2], math.ceil(q.shape[1] / KV_BLOCK))
-            gradients = FA4Backend().backward(ctx.spec, q, k, v, output, grad_output, lse, block_mask=mask)
+            mask = kept_to_block_mask(
+                kept, q.shape[0], q.shape[2], math.ceil(q.shape[1] / KV_BLOCK)
+            )
+            gradients = FA4Backend().backward(
+                ctx.spec, q, k, v, output, grad_output, lse, block_mask=mask
+            )
         return None, *gradients, None
 
 
 def baseline_attention(method, q, k, v, *, density=0.25, kept=None):
     assert method in METHODS and q.shape == k.shape == v.shape
     assert q.ndim == 4 and q.shape[-1] == 128 and q.shape[1] > 0
-    assert q.device == k.device == v.device and q.is_cuda and q.dtype == k.dtype == v.dtype == torch.bfloat16
+    assert (
+        q.device == k.device == v.device
+        and q.is_cuda
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+    )
     q, k, v = (x.contiguous() for x in (q, k, v))
     if method == "fa2":
         assert kept is None, "Dense FA2 does not accept a sparse gate"

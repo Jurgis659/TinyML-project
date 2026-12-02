@@ -20,7 +20,9 @@ def _offset(bh, seq, rows, cols, H: tl.constexpr, D: tl.constexpr):
 
 @triton.jit
 def _expcast(delta_log2):
-    byte = tl.minimum(tl.maximum(libdevice.rint(8.0 * delta_log2 + 119.65), 0.0), 120.0).to(tl.uint8)
+    byte = tl.minimum(tl.maximum(libdevice.rint(8.0 * delta_log2 + 119.65), 0.0), 120.0).to(
+        tl.uint8
+    )
     return byte.to(tl.float8e4nv, bitcast=True).to(tl.float32) * (1.0 / 256.0)
 
 
@@ -41,8 +43,22 @@ def _left_fp32_dot(a, b):
 
 
 @triton.jit
-def _forward(Q, K, R, MU, O, LSE, PREFIX, NQ: tl.constexpr, NK: tl.constexpr, H: tl.constexpr,
-             D: tl.constexpr, SCALE2: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
+def _forward(
+    Q,
+    K,
+    R,
+    MU,
+    O,
+    LSE,
+    PREFIX,
+    NQ: tl.constexpr,
+    NK: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    SCALE2: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
     bh = tl.program_id(1)
     rows = tl.program_id(0) * BM + tl.arange(0, BM)
     cols = tl.arange(0, D)
@@ -65,18 +81,39 @@ def _forward(Q, K, R, MU, O, LSE, PREFIX, NQ: tl.constexpr, NK: tl.constexpr, H:
         mass = tl.sum(tl.exp2(delta), axis=1)
         old_scale = tl.exp2(maximum - new_max)
         cast_p = _expcast(delta).to(tl.bfloat16)
-        numerator = numerator * old_scale[:, None] + _right_fp32_dot(cast_p, r) + mass[:, None] * mean[None, :]
+        numerator = (
+            numerator * old_scale[:, None]
+            + _right_fp32_dot(cast_p, r)
+            + mass[:, None] * mean[None, :]
+        )
         normalizer = normalizer * old_scale + mass
         maximum = new_max
         tl.store(PREFIX + (bh * blocks + tile) * NQ + rows, maximum, rows < NQ)
-    tl.store(O + _offset(bh, NQ, rows, cols, H, D), numerator / normalizer[:, None], rows[:, None] < NQ)
+    tl.store(
+        O + _offset(bh, NQ, rows, cols, H, D), numerator / normalizer[:, None], rows[:, None] < NQ
+    )
     tl.store(LSE + bh * NQ + rows, maximum + tl.log2(normalizer), rows < NQ)
 
 
 @triton.jit
-def _backward_q(Q, K, R, MU, G, LSE, DELTA, DQ, NQ: tl.constexpr, NK: tl.constexpr,
-                H: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr, SCALE2: tl.constexpr,
-                BM: tl.constexpr, BN: tl.constexpr):
+def _backward_q(
+    Q,
+    K,
+    R,
+    MU,
+    G,
+    LSE,
+    DELTA,
+    DQ,
+    NQ: tl.constexpr,
+    NK: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    SCALE: tl.constexpr,
+    SCALE2: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
     bh = tl.program_id(1)
     rows = tl.program_id(0) * BM + tl.arange(0, BM)
     cols = tl.arange(0, D)
@@ -102,9 +139,29 @@ def _backward_q(Q, K, R, MU, G, LSE, DELTA, DQ, NQ: tl.constexpr, NK: tl.constex
 
 
 @triton.jit
-def _backward_kv(Q, K, R, MU, G, LSE, PREFIX, DELTA, PI, DK, DR, CORR, NQ: tl.constexpr, NK: tl.constexpr,
-                 H: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr, SCALE2: tl.constexpr,
-                 BM: tl.constexpr, BN: tl.constexpr, GROUP: tl.constexpr):
+def _backward_kv(
+    Q,
+    K,
+    R,
+    MU,
+    G,
+    LSE,
+    PREFIX,
+    DELTA,
+    PI,
+    DK,
+    DR,
+    CORR,
+    NQ: tl.constexpr,
+    NK: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    SCALE: tl.constexpr,
+    SCALE2: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    GROUP: tl.constexpr,
+):
     tile = tl.program_id(0)
     bh = tl.program_id(1)
     keys = tile * BN + tl.arange(0, BN)
@@ -126,11 +183,15 @@ def _backward_kv(Q, K, R, MU, G, LSE, PREFIX, DELTA, PI, DK, DR, CORR, NQ: tl.co
         g = tl.load(G + q_offset, rows[:, None] < NQ, 0.0)
         lse = tl.load(LSE + bh * NQ + rows, rows < NQ, 0.0)
         delta = tl.load(DELTA + bh * NQ + rows, rows < NQ, 0.0)
-        prefix = tl.load(PREFIX + (bh * triton.cdiv(NK, GROUP) + group) * NQ + rows, rows < NQ, 0.0)
+        prefix = tl.load(
+            PREFIX + (bh * triton.cdiv(NK, GROUP) + group) * NQ + rows, rows < NQ, 0.0
+        )
         scores = tl.dot(k, tl.trans(q)) * SCALE2
         valid = (keys[:, None] < NK) & (rows[None, :] < NQ)
         p = tl.where(valid, tl.exp2(scores - lse[None, :]), 0.0)
-        cast_p = tl.where(valid, _expcast(scores - prefix[None, :]) * tl.exp2(prefix - lse)[None, :], 0.0)
+        cast_p = tl.where(
+            valid, _expcast(scores - prefix[None, :]) * tl.exp2(prefix - lse)[None, :], 0.0
+        )
         dp = _left_fp32_dot(v_ste, tl.trans(g))
         dk += _left_fp32_dot(p * (dp - delta[None, :]), q)
         dr += _left_fp32_dot(cast_p, g)
@@ -145,8 +206,17 @@ def _backward_kv(Q, K, R, MU, G, LSE, PREFIX, DELTA, PI, DK, DR, CORR, NQ: tl.co
 
 
 @triton.jit
-def _complete_value_gradient(DR, CORR, PI, DV, NK: tl.constexpr, H: tl.constexpr,
-                             D: tl.constexpr, SUB: tl.constexpr, GROUP: tl.constexpr):
+def _complete_value_gradient(
+    DR,
+    CORR,
+    PI,
+    DV,
+    NK: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    SUB: tl.constexpr,
+    GROUP: tl.constexpr,
+):
     group = tl.program_id(0)
     bh = tl.program_id(1)
     keys = group * GROUP + tl.arange(0, GROUP)
@@ -158,7 +228,9 @@ def _complete_value_gradient(DR, CORR, PI, DV, NK: tl.constexpr, H: tl.constexpr
     correction = tl.sum(partial, axis=0) / tl.minimum(GROUP, NK - group * GROUP)
     dr = tl.load(DR + _offset(bh, NK, keys, cols, H, D), keys[:, None] < NK, 0.0)
     original = tl.load(PI + bh * NK + keys, keys < NK, 0)
-    tl.store(DV + _offset(bh, NK, original, cols, H, D), dr + correction[None, :], keys[:, None] < NK)
+    tl.store(
+        DV + _offset(bh, NK, original, cols, H, D), dr + correction[None, :], keys[:, None] < NK
+    )
 
 
 class _VCAttention(torch.autograd.Function):
@@ -180,8 +252,21 @@ class _VCAttention(torch.autograd.Function):
         prefix = torch.empty((batch, heads, blocks, queries), device=q.device, dtype=torch.float32)
         scale = 1 / math.sqrt(width)
         _forward[(triton.cdiv(queries, 32), batch * heads)](
-            q, sorted_k, residual, means, output, lse, prefix, queries, keys, heads, width,
-            scale * math.log2(math.e), 32, block_size, num_warps=4,
+            q,
+            sorted_k,
+            residual,
+            means,
+            output,
+            lse,
+            prefix,
+            queries,
+            keys,
+            heads,
+            width,
+            scale * math.log2(math.e),
+            32,
+            block_size,
+            num_warps=4,
         )
         ctx.save_for_backward(q, sorted_k, residual, means, output, lse, prefix, permutation)
         ctx.block_size = block_size
@@ -199,19 +284,66 @@ class _VCAttention(torch.autograd.Function):
         delta = (g.float() * output).sum(-1).transpose(1, 2).contiguous()
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(k)
         _backward_q[(triton.cdiv(nq, 32), batch * heads)](
-            q, k, residual, means, g, lse, delta, dq, nq, nk, heads, width, scale, scale2,
-            32, block_size, num_warps=4,
+            q,
+            k,
+            residual,
+            means,
+            g,
+            lse,
+            delta,
+            dq,
+            nq,
+            nk,
+            heads,
+            width,
+            scale,
+            scale2,
+            32,
+            block_size,
+            num_warps=4,
         )
         subtile = 32
         subtiles = triton.cdiv(nk, subtile)
         dr = torch.empty_like(k, dtype=torch.float32)
-        corrections = torch.empty((batch, heads, subtiles, width), device=q.device, dtype=torch.float32)
+        corrections = torch.empty(
+            (batch, heads, subtiles, width), device=q.device, dtype=torch.float32
+        )
         _backward_kv[(subtiles, batch * heads)](
-            q, k, residual, means, g, lse, prefix, delta, permutation, dk, dr, corrections,
-            nq, nk, heads, width, scale, scale2, 32, subtile, block_size, num_warps=4, num_stages=1,
+            q,
+            k,
+            residual,
+            means,
+            g,
+            lse,
+            prefix,
+            delta,
+            permutation,
+            dk,
+            dr,
+            corrections,
+            nq,
+            nk,
+            heads,
+            width,
+            scale,
+            scale2,
+            32,
+            subtile,
+            block_size,
+            num_warps=4,
+            num_stages=1,
         )
         _complete_value_gradient[(triton.cdiv(nk, block_size), batch * heads)](
-            dr, corrections, permutation, dv, nk, heads, width, subtile, block_size, num_warps=4,
+            dr,
+            corrections,
+            permutation,
+            dv,
+            nk,
+            heads,
+            width,
+            subtile,
+            block_size,
+            num_warps=4,
         )
         return dq, dk, dv, None, None
 

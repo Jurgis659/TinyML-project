@@ -1,8 +1,8 @@
 """Attention backend selection for the proposal and the later Wispr comparison."""
+
 from functools import partial
 
 import torch
-
 
 PROPOSAL_METHODS = ("vc", "fa2", "sparse-fa4", "pisa-fa4")
 SPARSE = ("sparse-fa4", "pisa-fa4", "pisa-single")
@@ -19,9 +19,11 @@ def dense_reference(q, k, v):
 def fixed_choices(method, q, k, v, density):
     if method in SPARSE:
         from benchmarks.proposal_baselines import select_kept
+
         return {"kept": select_kept(q, k, v, density=density)}
     if method == "vc":
         from nunchux.attnbwd.backends.vc_reference import value_permutation
+
         return {"permutation": value_permutation(v)}
     return {}
 
@@ -38,6 +40,7 @@ def attention(method, density, *, reference=False, choices=None):
         return partial(impl, **choices)
     if method == SAGE:
         from nunchux.attnbwd.backends import sagebwd_reconstruction as sage
+
         assert not reference, "The SageBwd surrogate uses an explicit VJP oracle."
         return sage.sagebwd_reconstruction
     if method == "dense-fa4":
@@ -54,6 +57,7 @@ def attention(method, density, *, reference=False, choices=None):
             return attention("pisa-fa4", density, reference=True, choices=choices)
         from benchmarks.proposal_baselines import select_kept
         from examples.regression_fit.run_pisa_cuda import kernel_attention
+
         run = kernel_attention("pisa_cuda", single_pass=True)
 
         def pisa_single(q, k, v):
@@ -63,6 +67,7 @@ def attention(method, density, *, reference=False, choices=None):
         return pisa_single
     assert method in PROPOSAL_METHODS
     from benchmarks.proposal_baselines import baseline_attention, baseline_reference
+
     impl = baseline_reference if reference else baseline_attention
     return partial(impl, method, density=density, **choices)
 

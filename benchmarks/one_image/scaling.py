@@ -1,4 +1,5 @@
 """Run with torchrun on one node, using eight 512-query microbatches per optimizer step."""
+
 import argparse
 import hashlib
 import json
@@ -7,13 +8,12 @@ import time
 from pathlib import Path
 
 import torch
+from fit import TARGET_SHA256, ImageField, coordinates, errors, synchronize
 from PIL import Image
-from torch import distributed as dist, nn
+from torch import distributed as dist
+from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel, ShardingStrategy
 from torch.nn import functional as F
-
-from fit import ImageField, TARGET_SHA256, coordinates, errors, synchronize
-
 
 SEQUENCE_LENGTH = 512
 GLOBAL_MICROBATCHES = 8
@@ -63,10 +63,15 @@ def main():
         generator = torch.Generator().manual_seed(args.seed + 1)
         split = torch.randperm(len(values), generator=generator)
         train, held = split[:768].to(device), split[768:].to(device)
-        schedule = torch.randint(len(train), (args.steps, GLOBAL_MICROBATCHES, SEQUENCE_LENGTH), generator=generator)
+        schedule = torch.randint(
+            len(train), (args.steps, GLOBAL_MICROBATCHES, SEQUENCE_LENGTH), generator=generator
+        )
         local_indices = train[schedule.chunk(world, dim=1)[rank].to(device)]
-        model = FullyShardedDataParallel(LocalMicrobatches(args.backend, dtype).to(device),
-                                         device_id=device, sharding_strategy=ShardingStrategy.FULL_SHARD)
+        model = FullyShardedDataParallel(
+            LocalMicrobatches(args.backend, dtype).to(device),
+            device_id=device,
+            sharding_strategy=ShardingStrategy.FULL_SHARD,
+        )
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.005, weight_decay=0)
 
         def backward(indices):
@@ -89,14 +94,30 @@ def main():
             prediction = model(features.reshape(2, SEQUENCE_LENGTH, -1)).flatten()
         if rank == 0:
             seconds = elapsed.item()
-            result = dict(backend=args.backend, workers=world, hardware=torch.cuda.get_device_name(device)
-                          if device.type == "cuda" else "CPU smoke", torch=torch.__version__, seed=args.seed,
-                          steps=args.steps, warmup=args.warmup, global_microbatches=GLOBAL_MICROBATCHES,
-                          queries_per_microbatch=SEQUENCE_LENGTH, local_microbatches=GLOBAL_MICROBATCHES // world,
-                          head_width=HEAD_WIDTH, attention_dtype=str(dtype), elapsed_seconds_max_rank=seconds,
-                          milliseconds_per_step=seconds * 1000 / args.steps,
-                          pixel_queries_per_second=args.steps * GLOBAL_MICROBATCHES * SEQUENCE_LENGTH / seconds,
-                          final_train=errors(prediction, values, train), final_held_out=errors(prediction, values, held))
+            result = {
+                "backend": args.backend,
+                "workers": world,
+                "hardware": torch.cuda.get_device_name(device)
+                if device.type == "cuda"
+                else "CPU smoke",
+                "torch": torch.__version__,
+                "seed": args.seed,
+                "steps": args.steps,
+                "warmup": args.warmup,
+                "global_microbatches": GLOBAL_MICROBATCHES,
+                "queries_per_microbatch": SEQUENCE_LENGTH,
+                "local_microbatches": GLOBAL_MICROBATCHES // world,
+                "head_width": HEAD_WIDTH,
+                "attention_dtype": str(dtype),
+                "elapsed_seconds_max_rank": seconds,
+                "milliseconds_per_step": seconds * 1000 / args.steps,
+                "pixel_queries_per_second": args.steps
+                * GLOBAL_MICROBATCHES
+                * SEQUENCE_LENGTH
+                / seconds,
+                "final_train": errors(prediction, values, train),
+                "final_held_out": errors(prediction, values, held),
+            }
             args.output.parent.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(result, indent=2, allow_nan=False)
             with args.output.open("x") as f:

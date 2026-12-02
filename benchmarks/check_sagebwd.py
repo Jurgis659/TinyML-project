@@ -1,4 +1,5 @@
 """Compare the independent SageBwd reconstruction, its scalar-equation oracle and dense attention."""
+
 import argparse
 import json
 from pathlib import Path
@@ -36,25 +37,42 @@ def check(case, gpu, dtype):
     dense = F.scaled_dot_product_attention(*(a.transpose(1, 2) for a in inputs)).transpose(1, 2)
     dense_ref = (dense, *torch.autograd.grad(dense, inputs, do.double()))
     assert all(torch.isfinite(x).all() for x in ref)
-    assert torch.allclose(exact_grads[1].sum(dim=1), torch.zeros_like(exact_grads[1][:, 0]), atol=1e-9)
+    assert torch.allclose(
+        exact_grads[1].sum(dim=1), torch.zeros_like(exact_grads[1][:, 0]), atol=1e-9
+    )
     if case == "zero":
         assert all(not torch.count_nonzero(g) for g in exact_grads)
         assert torch.allclose(exact_out, exact_out[:, :1].expand_as(exact_out))
     cast_ref = [x.to(dtype).double() for x in ref]
     names = ("out", "dQ", "dK", "dV")
-    result = {"case": case, "storage_dtype": str(dtype), "shape_q": list(q.shape), "shape_k": list(k.shape),
-              "quantization_vs_dense_fp64": {key: metrics(x, y) for key, x, y in zip(names, cast_ref, dense_ref)}}
+    result = {
+        "case": case,
+        "storage_dtype": str(dtype),
+        "shape_q": list(q.shape),
+        "shape_k": list(k.shape),
+        "quantization_vs_dense_fp64": {
+            key: metrics(x, y) for key, x, y in zip(names, cast_ref, dense_ref, strict=True)
+        },
+    }
     if gpu:
         from nunchux.attnbwd.backends.sagebwd_reconstruction import sagebwd_reconstruction
+
         def run():
             x = [a.cuda().requires_grad_() for a in (q, k, v)]
             out = sagebwd_reconstruction(*x)
             return tuple(a.detach().cpu() for a in (out, *torch.autograd.grad(out, x, do.cuda())))
+
         measured = run()
-        result["kernel_vs_reference"] = {name: metrics(x, y) for name, x, y in zip(names, measured, cast_ref)}
+        result["kernel_vs_reference"] = {
+            name: metrics(x, y) for name, x, y in zip(names, measured, cast_ref, strict=True)
+        }
         # Rounding near an INT8 bin boundary can flip a quantized entry. Judge aggregate discrepancy.
-        assert all(m["relative_l2"] < 0.025 for m in result["kernel_vs_reference"].values()), result
-        assert all(torch.equal(x, y) for x, y in zip(measured, run())), "Output or gradient changed across repeats"
+        assert all(m["relative_l2"] < 0.025 for m in result["kernel_vs_reference"].values()), (
+            result
+        )
+        assert all(torch.equal(x, y) for x, y in zip(measured, run(), strict=True)), (
+            "Output or gradient changed across repeats"
+        )
         result["bitwise_repeat"] = True
     return result
 
@@ -66,10 +84,16 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(2)
     gpu = args.device == "cuda"
-    result = {"implementation": "Independent SageBwd Algorithms 1/2 reconstruction",
-              "device": torch.cuda.get_device_name() if gpu else "CPU reference only", "torch": torch.__version__,
-              "cases": [check(case, gpu, dtype) for dtype in (torch.bfloat16, torch.float16)
-                        for case in ("normal", "tails", "peaked", "zero")]}
+    result = {
+        "implementation": "Independent SageBwd Algorithms 1/2 reconstruction",
+        "device": torch.cuda.get_device_name() if gpu else "CPU reference only",
+        "torch": torch.__version__,
+        "cases": [
+            check(case, gpu, dtype)
+            for dtype in (torch.bfloat16, torch.float16)
+            for case in ("normal", "tails", "peaked", "zero")
+        ],
+    }
     with args.output.open("x") as f:
         f.write(json.dumps(result, indent=2, allow_nan=False) + "\n")
     print(f"Verified {len(result['cases'])} cases on {result['device']}")

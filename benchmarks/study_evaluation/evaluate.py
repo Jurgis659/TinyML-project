@@ -1,12 +1,20 @@
 import hashlib
-from pathlib import Path
 import statistics
 import time
+from pathlib import Path
 
 import torch
 from torch.nn import functional as F
 
-from .methods import SAGE, SPARSE, attention, dense_reference, fixed_choices, synchronize, synthetic
+from .methods import (
+    SAGE,
+    SPARSE,
+    attention,
+    dense_reference,
+    fixed_choices,
+    synchronize,
+    synthetic,
+)
 
 
 def read_fixture(path, device, heads, seed):
@@ -22,9 +30,11 @@ def read_fixture(path, device, heads, seed):
     upstream = torch.randn(tensors[0].shape, generator=gen).to(torch.bfloat16)
     # All three tensors must be real pretrained, post-processing activations. An upstream
     # vector drawn independently tests the Jacobian on those activations.
-    source = {"fixture_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
-              "metadata": metadata,
-              "upstream": "Seeded synthetic vector on captured Q, K and V."}
+    source = {
+        "fixture_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+        "metadata": metadata,
+        "upstream": "Seeded synthetic vector on captured Q, K and V.",
+    }
     return [t.to(device) for t in (*tensors, upstream)], source
 
 
@@ -32,7 +42,7 @@ def value_and_grad(fn, tensors, dtype):
     q, k, v = [t.detach().to(dtype).requires_grad_() for t in tensors[:3]]
     out = fn(q, k, v)
     grads = torch.autograd.grad(out, (q, k, v), tensors[3].to(out.dtype))
-    results = dict(zip(("out", "dq", "dk", "dv"), (out.detach(), *grads)))
+    results = dict(zip(("out", "dq", "dk", "dv"), (out.detach(), *grads), strict=True))
     assert all(t.shape == q.shape and torch.isfinite(t).all() for t in results.values())
     return results
 
@@ -41,9 +51,11 @@ def distances(actual, expected):
     x, ref = actual.double().reshape(-1), expected.double().reshape(-1)
     denom = ref.norm()
     assert denom > 0
-    return {"rrmse": ((x - ref).norm() / denom).item(),
-            "cosine": F.cosine_similarity(x, ref, dim=0).item(),
-            "max_abs": (x - ref).abs().max().item()}
+    return {
+        "rrmse": ((x - ref).norm() / denom).item(),
+        "cosine": F.cosine_similarity(x, ref, dim=0).item(),
+        "max_abs": (x - ref).abs().max().item(),
+    }
 
 
 def numerical_result(method, density, inputs):
@@ -52,13 +64,14 @@ def numerical_result(method, density, inputs):
     fn = attention(method, density, choices=choices)
     if method == SAGE:
         from nunchux.attnbwd.backends.sagebwd_oracle import sagebwd_reference_vjp
+
         refs = []
         for dtype in (torch.float64, torch.float32):
             out, grads = sagebwd_reference_vjp(*inputs, accumulation_dtype=dtype)
             tensors = (out, *grads)
             if dtype == torch.float32:
                 tensors = tuple(x.to(torch.bfloat16) for x in tensors)
-            refs.append(dict(zip(("out", "dq", "dk", "dv"), tensors)))
+            refs.append(dict(zip(("out", "dq", "dk", "dv"), tensors, strict=True)))
         truth, floor = refs
     else:
         ref_fn = attention(method, density, reference=True, choices=choices)
@@ -77,21 +90,33 @@ def numerical_result(method, density, inputs):
         lower_precision = distances(floor[name], truth[name])
         denom = lower_precision["rrmse"]
         comparisons[name] = {
-            "kernel_vs_surrogate_fp64": fidelity, "plain_bf16_vs_surrogate_fp64": lower_precision,
+            "kernel_vs_surrogate_fp64": fidelity,
+            "plain_bf16_vs_surrogate_fp64": lower_precision,
             "rrmse_over_bf16_floor": fidelity["rrmse"] / denom if denom else None,
             "kernel_vs_dense_fp64": distances(got[name], dense[name]),
             "automatic_choices_match_fixed": torch.equal(repeat[name], got[name]),
             "two_automatic_runs_bitwise_equal": torch.equal(repeat[name], repeat_again[name]),
-            "repeat_max_abs": (repeat[name].double() - repeat_again[name].double()).abs().max().item(),
+            "repeat_max_abs": (repeat[name].double() - repeat_again[name].double())
+            .abs()
+            .max()
+            .item(),
         }
     with torch.no_grad():
-        logits = (q[:, :min(32, q.shape[1])].transpose(1, 2).double() @
-                  k.transpose(1, 2).double().transpose(-1, -2)) * q.shape[-1] ** -0.5
+        logits = (
+            q[:, : min(32, q.shape[1])].transpose(1, 2).double()
+            @ k.transpose(1, 2).double().transpose(-1, -2)
+        ) * q.shape[-1] ** -0.5
         top_probability = logits.softmax(-1).amax(-1).mean().item()
-    return {"comparisons": comparisons, "shape_bshd": list(q.shape),
-            "mean_dense_top_probability_first_32_queries": top_probability,
-            "floor_definition": ("Explicit INT8 surrogate VJP with FP32 accumulation and BF16 boundaries."
-                                 if method == SAGE else "BF16 reference tensors and autocast matmuls, with reference normalization/accumulators.")}
+    return {
+        "comparisons": comparisons,
+        "shape_bshd": list(q.shape),
+        "mean_dense_top_probability_first_32_queries": top_probability,
+        "floor_definition": (
+            "Explicit INT8 surrogate VJP with FP32 accumulation and BF16 boundaries."
+            if method == SAGE
+            else "BF16 reference tensors and autocast matmuls, with reference normalization/accumulators."
+        ),
+    }
 
 
 def measure(call, device, warmup, repetitions):
@@ -107,8 +132,12 @@ def measure(call, device, warmup, repetitions):
         synchronize(device)
         samples.append((time.perf_counter_ns() - start) / 1000)
     peak = torch.cuda.max_memory_allocated(device)
-    return {"wall_us": samples, "median_us": statistics.median(samples),
-            "pytorch_peak_allocated_bytes": peak, "pytorch_extra_peak_bytes": peak - baseline_memory}
+    return {
+        "wall_us": samples,
+        "median_us": statistics.median(samples),
+        "pytorch_peak_allocated_bytes": peak,
+        "pytorch_extra_peak_bytes": peak - baseline_memory,
+    }
 
 
 def timing_result(method, density, length, args, device):
@@ -126,29 +155,42 @@ def timing_result(method, density, length, args, device):
 
     # Forward and combined measure selection, sorting, preprocessing and packing
     # performed by each normal call. Backward reuses grad state from its own forward.
-    timing = {"forward": measure(forward, device, args.warmup, args.repeats),
-              "combined": measure(combined, device, args.warmup, args.repeats)}
+    timing = {
+        "forward": measure(forward, device, args.warmup, args.repeats),
+        "combined": measure(combined, device, args.warmup, args.repeats),
+    }
     out = fn(q, k, v)
 
     def backward():
         torch.autograd.grad(out, (q, k, v), upstream, retain_graph=True)
 
     timing["backward"] = measure(backward, device, args.warmup, args.repeats)
-    return {"shape_bshd": list(q.shape), "timing": timing,
-            "timing_scope": "Synchronized wall time. Forward and combined include preprocessing. "
-                            "Backward retains a single saved-state graph. Memory is PyTorch allocator only.",
-            "warmup": args.warmup, "repetitions": args.repeats}
+    return {
+        "shape_bshd": list(q.shape),
+        "timing": timing,
+        "timing_scope": "Synchronized wall time. Forward and combined include preprocessing. "
+        "Backward retains a single saved-state graph. Memory is PyTorch allocator only.",
+        "warmup": args.warmup,
+        "repetitions": args.repeats,
+    }
 
 
 def measurement_cases(args, device):
     for case in args.cases:
         if case == "captured":
-            assert args.fixture and args.fixture.is_file(), "Provide an actual pretrained activation fixture."
+            assert args.fixture and args.fixture.is_file(), (
+                "Provide an actual pretrained activation fixture."
+            )
             tensors, source = read_fixture(args.fixture, device, args.heads, args.seed)
             yield case, tensors[0].shape[1], tensors, source
         else:
             for length in args.lengths:
-                yield case, length, synthetic(case, length, args.heads, device, args.seed), {"case": case}
+                yield (
+                    case,
+                    length,
+                    synthetic(case, length, args.heads, device, args.seed),
+                    {"case": case},
+                )
 
 
 def densities(method, values):

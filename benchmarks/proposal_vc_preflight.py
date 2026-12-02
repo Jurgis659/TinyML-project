@@ -31,13 +31,17 @@ def check_case(name, batch, queries, keys, heads, width, sharpness, seed):
     generator = torch.Generator(device="cuda").manual_seed(seed)
 
     def sample(tokens):
-        return torch.randn(batch, tokens, heads, width, generator=generator, device="cuda", dtype=torch.bfloat16)
+        return torch.randn(
+            batch, tokens, heads, width, generator=generator, device="cuda", dtype=torch.bfloat16
+        )
 
     q, k, v, upstream = sample(queries) * sharpness, sample(keys), sample(keys), sample(queries)
     permutation = value_permutation(v)
     measured = run_and_differentiate(vc_attention, (q, k, v), upstream, permutation, q.dtype)
     repeated = run_and_differentiate(vc_attention, (q, k, v), upstream, permutation, q.dtype)
-    oracle = run_and_differentiate(vc_attention_reference, (q, k, v), upstream, permutation, torch.float64)
+    oracle = run_and_differentiate(
+        vc_attention_reference, (q, k, v), upstream, permutation, torch.float64
+    )
     bf16 = run_and_differentiate(vc_attention_reference, (q, k, v), upstream, permutation, q.dtype)
     rows = {}
     for operation in measured:
@@ -51,8 +55,13 @@ def check_case(name, batch, queries, keys, heads, width, sharpness, seed):
             "rrmse_pass": error["rrmse"] <= threshold,
             "repeat_bitwise_identical": torch.equal(measured[operation], repeated[operation]),
         }
-    return {"case": name, "B_NQ_NK_H_D": [batch, queries, keys, heads, width], "query_multiplier": sharpness,
-            "seed": seed, "metrics": rows}
+    return {
+        "case": name,
+        "B_NQ_NK_H_D": [batch, queries, keys, heads, width],
+        "query_multiplier": sharpness,
+        "seed": seed,
+        "metrics": rows,
+    }
 
 
 def main():
@@ -67,14 +76,18 @@ def main():
         ("three-partial-tiles", 2, 133, 317, 2, 128, 1.0),
         ("sharply-peaked", 1, 151, 257, 2, 128, 16.0),
     ]
-    result = {"torch": torch.__version__, "gpu": torch.cuda.get_device_name(), "cases": [
-        check_case(*case, seed=962 + index) for index, case in enumerate(cases)
-    ]}
+    result = {
+        "torch": torch.__version__,
+        "gpu": torch.cuda.get_device_name(),
+        "cases": [check_case(*case, seed=962 + index) for index, case in enumerate(cases)],
+    }
     checks = [data for case in result["cases"] for data in case["metrics"].values()]
     result["pass"] = all(row["rrmse_pass"] and row["repeat_bitwise_identical"] for row in checks)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
-    print(f"{result['gpu']}: {len(cases)} cases and {len(checks)} output/gradient checks, pass={result['pass']}")
+    print(
+        f"{result['gpu']}: {len(cases)} cases and {len(checks)} output/gradient checks, pass={result['pass']}"
+    )
     if not result["pass"]:
         raise RuntimeError(f"See numerical errors and BF16 floors in {args.output}")
 

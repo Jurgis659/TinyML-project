@@ -1,11 +1,13 @@
 """Evaluate the proposal's attention implementations on matched inputs."""
+
 import argparse
 import json
 import os
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 import torch
+
 from .evaluate import densities, measurement_cases, numerical_result, timing_result
 from .methods import METHODS, PROPOSAL_METHODS, SAGE, SPARSE
 from .toys import TASK_NAMES, fit
@@ -35,7 +37,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=("numerics", "timing", "toy"))
     p.add_argument("--methods", nargs="+", choices=METHODS, default=None)
-    p.add_argument("--cases", nargs="+", choices=("random", "peaked", "captured"), default=["random", "peaked"])
+    p.add_argument(
+        "--cases",
+        nargs="+",
+        choices=("random", "peaked", "captured"),
+        default=["random", "peaked"],
+    )
     p.add_argument("--fixture", type=Path)
     p.add_argument("--lengths", type=int, nargs="+", default=[512, 1024])
     p.add_argument("--heads", type=int, default=2)
@@ -62,14 +69,23 @@ def main():
         torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = False
     args.output.mkdir(parents=True, exist_ok=True)
-    meta = {"torch": str(torch.__version__), "cuda_build": torch.version.cuda, "seed": args.seed,
-            "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
-            "device": args.device, "mode": args.mode}
+    meta = {
+        "torch": str(torch.__version__),
+        "cuda_build": torch.version.cuda,
+        "seed": args.seed,
+        "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
+        "device": args.device,
+        "mode": args.mode,
+    }
 
     def save(method, density, label, result):
-        record = {**meta, "method": method, "keep_fraction": density,
-                  "method_label": "SageBwd independent reconstruction" if method == SAGE else method,
-                  **result}
+        record = {
+            **meta,
+            "method": method,
+            "keep_fraction": density,
+            "method_label": "SageBwd independent reconstruction" if method == SAGE else method,
+            **result,
+        }
         store(args.output / f"{args.mode}_{method}_{label}_keep{density:g}.json", record)
 
     if args.mode == "numerics":
