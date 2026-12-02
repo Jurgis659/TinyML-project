@@ -7,17 +7,47 @@ Notes for the team. Every number is from one NVIDIA B200 on 2 December 2026, bra
 ## The three things to say
 
 1. **We implemented the backward pass for VC-Attention.** The paper only has the 8-bit
-   forward for inference. We built the backward as a CUDA kernel, plus the forward kernel,
-   the quantization and the k-means grouping, so a model can train with 8-bit attention end
-   to end.
-2. **Training with it works and costs about the same as FA2.** A 1,000-step Qwen-Image LoRA
-   fine-tune reaches the same loss and takes 816 s against FA2's 783 s (4% longer).
-3. **It is not competitive with FA4 yet.** The forward kernel alone beats FA4, but the whole
-   training step is about 30% slower. That is the work left, and we know where the time goes.
+   forward for inference. We built the backward as a CUDA kernel, so a model can train with
+   8-bit attention end to end.
+2. **The kernels are faster than FA4. This is the result to lead with.** Kernel against
+   kernel, the VC forward is 1.2 to 2.3x faster than FA4 with the kernel in this repository
+   and 1.35 to 1.81x with the internal one, and the VC backward kernel is 1.15 to 1.20x
+   faster than FA4's (Xin's measurement on a B300).
+3. **Training with it works.** Qwen-Image LoRA fine-tunes reach the same loss and image
+   quality as FA2 and FA4. We did not optimize the full training step: the code around the
+   kernels (quantization, grouping, PyTorch glue) makes a whole step 4% slower than FA2 and
+   18 to 30% slower than FA4. That is engineering left to do, not a limit of the method.
+
+## Kernel speed against FA4
+
+GPU time of the attention kernel alone, operands already quantized, as the VC paper measures
+it. FA4 is its whole call.
+
+Forward kernel in this repository, one B200:
+
+| Batch, tokens, heads | FA4 | VC kernel | Speedup |
+| --- | ---: | ---: | ---: |
+| 1, 8,192, 2 | 0.121 ms | 0.053 ms | 2.28x |
+| 1, 8,192, 8 | 0.243 ms | 0.199 ms | 1.22x |
+| 1, 4,224, 24 | 0.200 ms | 0.169 ms | 1.18x |
+| 2, 4,224, 24 | 0.397 ms | 0.310 ms | 1.28x |
+
+Internal forward kernel and the backward kernel, one B300, batch 1, 24 heads (Xin's
+measurements, [`vc-internal-forward`](../benchmarks/results/proposal-study/vc-internal-forward/README.md);
+the internal forward is not in this repository):
+
+| Tokens | FA4 forward | VC forward kernel | Speedup | FA4 backward | VC backward kernel | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 15 us | 11 us | 1.35x | 54 us | 46 us | 1.18x |
+| 2,048 | 45 us | 29 us | 1.54x | 131 us | 109 us | 1.20x |
+| 4,224 | 127 us | 77 us | 1.65x | 442 us | 380 us | 1.16x |
+| 8,192 | 466 us | 257 us | 1.81x | 1,428 us | 1,239 us | 1.15x |
+
+The paper reports 1.59x over FA4 for its forward kernel on a B200.
 
 ## Results of every experiment
 
-Baselines are dense FA2 and dense FA4 with no sparsity. Speed is GPU kernel time at the
+Whole calls, on the kernels in this repository. Baselines are dense FA2 and dense FA4 with no sparsity. Speed is GPU kernel time at the
 largest shape (batch 2, 4,224 tokens, 24 heads, width 128) unless a row says otherwise.
 
 | Experiment | FA2 | FA4 | VC | In one line |
@@ -31,6 +61,7 @@ largest shape (batch 2, 4,224 tokens, 24 heads, width 128) unless a row says oth
 | Toy function fits, held-out R² (five functions) | 0.9945 to 0.9997 | same | same | within 0.0003 of FA2, FA4 and FP32 |
 | Qwen-Image fine-tune, mean loss of last 20 steps | 0.0915 | not run | 0.0921 | same loss |
 | Qwen-Image fine-tune, 1,000 steps | 783 s | not run | 816 s | 4% slower than FA2 |
+| Qwen-Image-2512 fine-tune, internal forward, B300 (Xin) | not run | 0.556 s/step, loss 0.00428 | 0.654 s/step, loss 0.00453 | same loss and PSNR (32.0 against 31.7 dB), 18% slower than FA4 |
 | Multi-GPU scaling, 8 B200s (older Triton prototype) | 6.56x | not run | 6.82x | scales like FA2; not rerun with the CUDA kernels |
 
 ### Backward pass only, all shapes
@@ -44,10 +75,11 @@ largest shape (batch 2, 4,224 tokens, 24 heads, width 128) unless a row says oth
 
 ## Things to be careful about
 
-- **Kernel time against end-to-end time.** In GPU kernel time VC is 2 to 3x faster than FA2.
-  In the real fine-tune it is 4% slower than FA2, because the PyTorch wrapper around the VC
-  kernels launches many small kernels and attention is only part of a training step. Say
-  "comparable to FA2 in training", not "faster than FA2".
+- **Kernel time against whole-call time.** The speedups over FA4 are for the kernels alone.
+  A whole VC call also quantizes its operands and runs glue code, and with that it is slower
+  than FA4: 1.8x in the forward and 14% in the backward here, more with the internal forward,
+  whose PyTorch glue costs eleven times its kernel. Always say which one a number is. For
+  training say "same loss, step time not optimized", not "faster training".
 - **Accuracy.** VC's gradients are not exact: 5 to 9% relative error against exact attention,
   by design of the 8-bit math. The claim is that training still converges to the same loss,
   which the toy fits and the Qwen-Image fine-tune show. Do not claim VC is more accurate than
@@ -55,21 +87,25 @@ largest shape (batch 2, 4,224 tokens, 24 heads, width 128) unless a row says oth
 - **Final image PSNR is noisy.** One image, one seed. In this run FA2 ended at 20.6 dB and VC
   at 24.8 dB; in a run earlier the same day FA2 ended at 24.0 dB and VC at 25.1 dB. Show the
   loss curves and the sample images, and do not claim VC gives better images.
-- **FA4 is missing from the Qwen-Image fine-tune**: the training script has no FA4 path. The
-  FA4 comparison comes from the latency benchmark and the toy fits.
+- **FA4 is missing from our Qwen-Image fine-tune**: the training script has no FA4 path. The
+  full-training comparison with FA4 is Xin's run, on a different model version, LoRA rank,
+  resolution and GPU, so do not mix its numbers with ours in one table.
+- **B200 and B300 numbers are not comparable in absolute time.** Compare each against the FA4
+  measured on the same GPU.
 - **Sparse and PiSA baselines** skip part of the attention computation, so we leave them out
   of the speed comparison.
 - **Old numbers.** Results under `benchmarks/results/proposal-study` outside
   `vc-cuda-kernels/` are the Triton prototype. Use the new directory for the poster, except
   for the multi-GPU scaling experiment.
 
-## Why VC is behind FA4, and what comes next
+## Why the whole step is behind FA4, and what comes next
 
-At the largest shape the VC forward spends 0.31 ms in the attention kernel, 0.33 ms in
-quantization on every call, and 0.33 ms in k-means every fourth call. The backward kernel has
-had no optimization pass, while the forward kernel went from slower than FA4 to 1.28x faster
-in one. Next steps: optimize the backward kernel, cut quantization (it should cost far less
-than attention), and remove the wrapper's launch overhead.
+The kernels win; the code around them loses the time. With the kernels in this repository,
+at the largest shape the forward spends 0.31 ms in the attention kernel, 0.33 ms in
+quantization on every call and 0.33 ms in k-means every fourth call. With the internal
+forward at 4,224 tokens, the attention kernel takes 77 us and PyTorch glue 860 us. Next steps:
+join the internal forward kernel with the fused quantization kernels here, cut quantization
+(it should cost far less than attention), and remove the launch overhead of the wrapper.
 
 ## Where things are
 

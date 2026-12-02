@@ -4,6 +4,8 @@ Every experiment of the proposal study that the CUDA path changes, rerun on 2 De
 
 Two VC rows appear where speed matters. `VC CUDA` runs k-means in PyTorch on every call, so it shares its value order with the FP64 surrogate. `VC CUDA, grouping reused` is the paper's schedule: the grouping is kept per call site and k-means (CUDA kernels, warm start) runs every fourth call.
 
+Measurements with the internal forward kernel, which is not in this repository, are in `../vc-internal-forward`. How to present all of it: `docs/presentation-notes.md`.
+
 Not rerun: the multi-GPU FSDP scaling experiment (`../qwen-fsdp`), which needs 2 to 8 B200s on one host.
 
 ## Latency (`latency/vc_step_latency.json`)
