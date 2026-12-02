@@ -56,6 +56,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <mutex>
 
 #include "nunchux_attnbwd/vc_bwd.h"
@@ -931,19 +932,14 @@ __device__ __forceinline__ int tile_exp(float amax) {
 }
 
 /**
- * @brief Codes of a ``[B, S, H, 128]`` bf16 tensor with one exponent per 128-row tile: ``x = code * 2^e``.
- * Grid ``(tiles, B * H)``, 128 threads. Optionally the largest row norm of the tile.
+ * @brief A row of 128 bf16 at ``src`` -> its codes at ``dst`` under the exponent of its 128-row tile, which
+ * the 128 threads (thread = row) agree on. Optionally the largest row norm of the tile.
  */
-__global__ void __launch_bounds__(kRows)
-    vc_prep_tile(const uint4 *x, uint4 *codes, int8_t *exps, float *rnorm, int S, int H, int NT) {
-    __shared__ uint32_t smx[4];
-    __shared__ uint32_t sss[4];
-    const int tid = threadIdx.x, t = blockIdx.x, bh = blockIdx.y;
-    const int row    = t * kRows + tid;
-    const bool live  = row < S;
-    const uint4 *src = x + ((int64_t(bh / H) * S + row) * H + bh % H) * 16;
-    uint32_t mx      = 0u;
-    float ss         = 0.f;
+__device__ __forceinline__ void
+    encode_tile_row(const uint4 *src, bool live, uint4 *dst, int8_t *exp, float *rnorm, uint32_t *smx, uint32_t *sss) {
+    const int tid = threadIdx.x;
+    uint32_t mx   = 0u;
+    float ss      = 0.f;
     if (live) {
 #pragma unroll
         for (int c = 0; c < 16; ++c) {
@@ -967,16 +963,335 @@ __global__ void __launch_bounds__(kRows)
     mx          = max(max(smx[0], smx[1]), max(smx[2], smx[3]));
     const int e = tile_exp(bf_lo(mx));
     if (tid == 0) {
-        exps[int64_t(bh) * NT + t] = int8_t(e);
+        *exp = int8_t(e);
         if (rnorm) {
-            rnorm[int64_t(bh) * NT + t] = sqrtf(__uint_as_float(max(max(sss[0], sss[1]), max(sss[2], sss[3]))));
+            *rnorm = sqrtf(__uint_as_float(max(max(sss[0], sss[1]), max(sss[2], sss[3]))));
         }
     }
     const float sc = pow2i(-e);
-    uint4 *dst     = codes + (int64_t(bh) * NT * kRows + row) * 8;
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
         dst[c] = live ? encode16(src[2 * c], src[2 * c + 1], sc) : make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+/**
+ * @brief Codes of a ``[B, S, H, 128]`` bf16 tensor with one exponent per 128-row tile: ``x = code * 2^e``.
+ * Grid ``(tiles, B * H)``, 128 threads. Optionally the largest row norm of the tile.
+ */
+__global__ void __launch_bounds__(kRows)
+    vc_prep_tile(const uint4 *x, uint4 *codes, int8_t *exps, float *rnorm, int S, int H, int NT) {
+    __shared__ uint32_t smx[4], sss[4];
+    const int t = blockIdx.x, bh = blockIdx.y, row = t * kRows + threadIdx.x;
+    const int64_t at = int64_t(bh) * NT + t;
+    encode_tile_row(x + ((int64_t(bh / H) * S + row) * H + bh % H) * 16, row < S, codes + (at * kRows + threadIdx.x) * 8,
+                    exps + at, rnorm ? rnorm + at : nullptr, smx, sss);
+}
+
+// The same code tiles straight from the model's q, k, v: the rotation, the MXFP8 round trip and the block
+// means of the torch preparation (nunchux.attnbwd.vc._operands) fused in front of the tile exponent.
+
+/** @brief The MX exponent of a block: the smallest ``e`` with ``amax <= 448 * 2^e``; 0 for an all-zero block. */
+__device__ __forceinline__ int mx_exp(float amax) {
+    const uint32_t b = __float_as_uint(amax);
+    return amax > 0.f ? max(int(b >> 23) - 135 + int((b & 0x7fffffu) > 0x600000u), -120) : 0;
+}
+/** @brief 32 fp32 through the MXFP8 round trip under their one scale: E4M3 values times ``2^e``. */
+__device__ __forceinline__ void mx_roundtrip(float *y) {
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        amax = fmaxf(amax, fabsf(y[i]));
+    }
+    const int e      = mx_exp(amax);
+    const float down = pow2i(-e), up = pow2i(e);
+#pragma unroll
+    for (int i = 0; i < 32; i += 4) {
+        const uint32_t code = e4m3x4(y[i] * down, y[i + 1] * down, y[i + 2] * down, y[i + 3] * down);
+        const uint32_t lo = e4m3x2_to_bf16x2(code), hi = e4m3x2_to_bf16x2(code >> 16);
+        y[i] = bf_lo(lo) * up, y[i + 1] = bf_hi(lo) * up, y[i + 2] = bf_lo(hi) * up, y[i + 3] = bf_hi(hi) * up;
+    }
+}
+
+/**
+ * @brief Codes of Q^ or K^ from the model's rows: the Hadamard rotation in blocks of ``HB`` (``gain`` its
+ * normalisation), the fold, the MXFP8 round trip per 32 channels, then one exponent per 128-row tile.
+ * ``pi``: the order of the rows, or null. Grid ``(tiles, B * H)``, thread = row; the row stays in registers.
+ */
+template <int HB>
+__global__ void __launch_bounds__(kRows) vc_prep_rot(
+    const uint4 *x, const int64_t *pi, uint4 *codes, int8_t *exps, float gain, float fold, int S, int H, int NT) {
+    __shared__ uint32_t smx[4];
+    const int tid = threadIdx.x, t = blockIdx.x, bh = blockIdx.y;
+    const int row = t * kRows + tid;
+    float y[kD];
+    float amax = 0.f;
+    if (row < S) {
+        const int64_t r  = pi ? pi[int64_t(bh) * S + row] : row;
+        const uint4 *src = x + ((int64_t(bh / H) * S + r) * H + bh % H) * 16;
+#pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            const uint4 v = src[c];
+            float *d      = y + 8 * c;
+            d[0] = bf_lo(v.x), d[1] = bf_hi(v.x), d[2] = bf_lo(v.y), d[3] = bf_hi(v.y);
+            d[4] = bf_lo(v.z), d[5] = bf_hi(v.z), d[6] = bf_lo(v.w), d[7] = bf_hi(v.w);
+        }
+#pragma unroll
+        for (int len = 1; len < HB; len <<= 1) { // x @ H, Sylvester order
+#pragma unroll
+            for (int i = 0; i < kD; i += 2 * len) {
+#pragma unroll
+                for (int j = i; j < i + len; ++j) {
+                    const float lo = y[j], hi = y[j + len];
+                    y[j] = lo + hi, y[j + len] = lo - hi;
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < kD; ++c) {
+            y[c] = y[c] * gain * fold;
+        }
+#pragma unroll
+        for (int c = 0; c < kD; c += 32) {
+            mx_roundtrip(y + c);
+        }
+#pragma unroll
+        for (int c = 0; c < kD; ++c) {
+            amax = fmaxf(amax, fabsf(y[c]));
+        }
+    }
+    uint32_t mx = __reduce_max_sync(0xffffffffu, __float_as_uint(amax)); // non-negative: bits order
+    if ((tid & 31) == 0) {
+        smx[tid >> 5] = mx;
+    }
+    __syncthreads();
+    mx               = max(max(smx[0], smx[1]), max(smx[2], smx[3]));
+    const int e      = tile_exp(__uint_as_float(mx));
+    const int64_t at = int64_t(bh) * NT + t;
+    if (tid == 0) {
+        exps[at] = int8_t(e);
+    }
+    const float sc = pow2i(-e);
+    uint4 *dst     = codes + (at * kRows + tid) * 8;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const float *d = y + 16 * c;
+        dst[c]         = row < S ? make_uint4(e4m3x4(d[0] * sc, d[1] * sc, d[2] * sc, d[3] * sc),
+                                              e4m3x4(d[4] * sc, d[5] * sc, d[6] * sc, d[7] * sc),
+                                              e4m3x4(d[8] * sc, d[9] * sc, d[10] * sc, d[11] * sc),
+                                              e4m3x4(d[12] * sc, d[13] * sc, d[14] * sc, d[15] * sc))
+                                  : make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+/**
+ * @brief Codes of R^ and the block mean from the model's values, a 128-row tile of the order ``pi``: the mean
+ * of the tile's rows (bf16, to ``mu``; null: no smoothing), the residual, the MXFP8 round trip per 32 rows of
+ * a channel, then one exponent for the tile. Grid ``(tiles, B * H)``; a thread is a row to read and to encode,
+ * a channel in between.
+ */
+__global__ void __launch_bounds__(kRows) vc_prep_val(
+    const uint4 *v, const int64_t *pi, uint16_t *mu, uint4 *codes, int8_t *exps, float *rnorm, int S, int H, int NT) {
+    __shared__ __align__(16) uint16_t tile[kRows][kD];
+    __shared__ uint32_t smx[4], sss[4];
+    const int tid = threadIdx.x, t = blockIdx.x, bh = blockIdx.y;
+    const int row = t * kRows + tid, n = min(kRows, S - t * kRows); // rows of the tile inside the sequence
+    uint4 *mine   = reinterpret_cast<uint4 *>(tile[tid]);
+    const int64_t r  = row < S ? (pi ? pi[int64_t(bh) * S + row] : row) : 0;
+    const uint4 *src = v + ((int64_t(bh / H) * S + r) * H + bh % H) * 16;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        mine[c] = row < S ? src[c] : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+    float m = 0.f;
+    if (mu) {
+        float sum = 0.f;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) { // rows past the sequence are zero
+            sum += bf_lo(tile[r][tid]);
+        }
+        const uint32_t bits = pack2(sum / float(n), 0.f) & 0xffffu;
+        mu[((int64_t(bh / H) * NT + t) * H + bh % H) * kD + tid] = uint16_t(bits);
+        m = bf_lo(bits);
+    }
+#pragma unroll
+    for (int g = 0; g < kRows; g += 32) { // rows past the sequence are zero: they never raise a block's scale
+        float y[32];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            y[i] = g + i < n ? bf_lo(tile[g + i][tid]) - m : 0.f;
+        }
+        mx_roundtrip(y);
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            if (g + i < n) {
+                tile[g + i][tid] = uint16_t(__float_as_uint(y[i]) >> 16); // an MX value is exact in bf16
+            }
+        }
+    }
+    __syncthreads();
+    const int64_t at = int64_t(bh) * NT + t;
+    encode_tile_row(mine, row < S, codes + (at * kRows + tid) * 8, exps + at, rnorm + at, smx, sss);
+}
+
+// ------------------------------------------------------------------ value grouping
+//
+// Lloyd's k-means over the value rows of a head, and the rows sorted by label: the order V-Smooth reads K and V
+// in. An iteration is four kernels: the labels, where each label's rows start, the sorted order, the centroids.
+// Every sum runs in a fixed order, so the order of the rows is reproducible.
+
+constexpr int kKmChunk = 32; // centroids in shared memory at a time
+
+/**
+ * @brief The nearest centroid of every row of a 128-row tile, by ``|c|^2 - 2 x.c`` (the first of equals).
+ * Also the row's rank among the rows of its label in the tile, and the tile's count of every label (``hist``).
+ * Grid ``(tiles, B * H)``, thread = row.
+ */
+__global__ void __launch_bounds__(kRows) vc_km_assign(
+    const uint4 *v, const float4 *cent, int32_t *label, int32_t *rank, int32_t *hist, int S, int H, int NT, int K) {
+    __shared__ float4 cs[kKmChunk * kD / 4];
+    __shared__ float cn[kKmChunk];
+    __shared__ int32_t lab[kRows];
+    const int tid = threadIdx.x, t = blockIdx.x, bh = blockIdx.y;
+    const int row = t * kRows + tid;
+    int32_t *mine = hist + (int64_t(bh) * NT + t) * K;
+    for (int c = tid; c < K; c += kRows) {
+        mine[c] = 0;
+    }
+    float y[kD];
+    const uint4 *src = v + ((int64_t(bh / H) * S + min(row, S - 1)) * H + bh % H) * 16;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        const uint4 x = src[c];
+        float *d      = y + 8 * c;
+        d[0] = bf_lo(x.x), d[1] = bf_hi(x.x), d[2] = bf_lo(x.y), d[3] = bf_hi(x.y);
+        d[4] = bf_lo(x.z), d[5] = bf_hi(x.z), d[6] = bf_lo(x.w), d[7] = bf_hi(x.w);
+    }
+    float best = 3.0e38f;
+    int arg    = 0;
+    for (int c0 = 0; c0 < K; c0 += kKmChunk) {
+        const float4 *from = cent + (int64_t(bh) * K + c0) * (kD / 4);
+#pragma unroll
+        for (int i = 0; i < kKmChunk * kD / 4 / kRows; ++i) {
+            const int at = tid + kRows * i; // of centroid c0 + at / 32
+            cs[at]       = c0 + at / 32 < K ? from[at] : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        __syncthreads();
+        if (tid < kKmChunk) {
+            float n = 0.f;
+#pragma unroll
+            for (int d = 0; d < kD / 4; ++d) {
+                const float4 f = cs[tid * 32 + d];
+                n              = fmaf(f.x, f.x, fmaf(f.y, f.y, fmaf(f.z, f.z, fmaf(f.w, f.w, n))));
+            }
+            cn[tid] = n;
+        }
+        __syncthreads();
+        for (int j = 0; j < kKmChunk; ++j) {
+            float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+#pragma unroll
+            for (int d = 0; d < kD / 4; ++d) {
+                const float4 f = cs[j * 32 + d];
+                d0 = fmaf(y[4 * d], f.x, d0), d1 = fmaf(y[4 * d + 1], f.y, d1);
+                d2 = fmaf(y[4 * d + 2], f.z, d2), d3 = fmaf(y[4 * d + 3], f.w, d3);
+            }
+            const float score = cn[j] - 2.f * ((d0 + d1) + (d2 + d3));
+            if (c0 + j < K && score < best) {
+                best = score, arg = c0 + j;
+            }
+        }
+        __syncthreads();
+    }
+    lab[tid] = row < S ? arg : -1;
+    __syncthreads();
+    int before = 0, after = 0;
+    for (int j = 0; j < kRows; ++j) {
+        before += int(lab[j] == arg && j < tid);
+        after  += int(lab[j] == arg && j > tid);
+    }
+    if (row < S) {
+        label[int64_t(bh) * S + row] = arg;
+        rank[int64_t(bh) * S + row]  = before;
+        if (after == 0) {
+            mine[arg] = before + 1;
+        }
+    }
+}
+
+/**
+ * @brief ``hist [NT, K]`` -> the rows of each label in the tiles before, and ``start [K + 1]``: where each
+ * label's rows start in the sorted order. Grid ``(B * H)``, a thread takes every 128th label.
+ */
+__global__ void __launch_bounds__(kRows) vc_km_offsets(int32_t *hist, int32_t *start, int NT, int K) {
+    const int tid = threadIdx.x;
+    int32_t *h = hist + int64_t(blockIdx.x) * NT * K, *s = start + int64_t(blockIdx.x) * (K + 1);
+    for (int c = tid; c < K; c += kRows) {
+        int run = 0;
+        for (int t = 0; t < NT; ++t) {
+            const int n  = h[t * K + c];
+            h[t * K + c] = run;
+            run += n;
+        }
+        s[c + 1] = run;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        s[0] = 0;
+        for (int c = 0; c < K; ++c) {
+            s[c + 1] += s[c];
+        }
+    }
+}
+
+/** @brief ``pi``: the rows sorted by label, ties in their own order. Grid ``(tiles, B * H)``, thread = row. */
+__global__ void __launch_bounds__(kRows) vc_km_order(
+    const int32_t *label, const int32_t *rank, const int32_t *hist, const int32_t *start, int64_t *pi, int S, int NT, int K) {
+    const int t = blockIdx.x, bh = blockIdx.y, row = t * kRows + threadIdx.x;
+    if (row < S) {
+        const int64_t at = int64_t(bh) * S + row;
+        const int l      = label[at];
+        pi[int64_t(bh) * S + start[int64_t(bh) * (K + 1) + l] + hist[(int64_t(bh) * NT + t) * K + l] + rank[at]] = row;
+    }
+}
+
+/**
+ * @brief A centroid: the mean of its rows, which ``pi`` holds side by side (an empty label keeps its own).
+ * Grid ``(K, B * H)``; a thread sums 8 channels of every 8th row, then the 8 partial sums add up in order.
+ */
+__global__ void __launch_bounds__(kRows) vc_km_update(
+    const uint4 *v, const int64_t *pi, const int32_t *start, float4 *cent, int S, int H, int K) {
+    __shared__ float part[8][kD];
+    const int tid = threadIdx.x, c = blockIdx.x, bh = blockIdx.y;
+    const int u = tid >> 4, g = tid & 15;
+    const int s0 = start[int64_t(bh) * (K + 1) + c], s1 = start[int64_t(bh) * (K + 1) + c + 1];
+    if (s0 == s1) {
+        return;
+    }
+    float a[8] = {};
+    for (int j = s0 + u; j < s1; j += 8) {
+        const uint4 x = v[((int64_t(bh / H) * S + pi[int64_t(bh) * S + j]) * H + bh % H) * 16 + g];
+        a[0] += bf_lo(x.x), a[1] += bf_hi(x.x), a[2] += bf_lo(x.y), a[3] += bf_hi(x.y);
+        a[4] += bf_lo(x.z), a[5] += bf_hi(x.z), a[6] += bf_lo(x.w), a[7] += bf_hi(x.w);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        part[u][8 * g + i] = a[i];
+    }
+    __syncthreads();
+    if (u == 0) {
+        float m[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float sum = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                sum += part[w][8 * g + i];
+            }
+            m[i] = sum / float(s1 - s0);
+        }
+        float4 *dst = cent + (int64_t(bh) * K + c) * (kD / 4) + 2 * g;
+        dst[0] = make_float4(m[0], m[1], m[2], m[3]), dst[1] = make_float4(m[4], m[5], m[6], m[7]);
     }
 }
 
@@ -1186,32 +1501,28 @@ extern "C" uint64_t nunchux_attnbwd_vc_cuda_workspace_bytes(int32_t B, int32_t H
     return uint64_t(B) * uint64_t(H) * uint64_t(tiles(Sq)) * kRows * kD * 4;
 }
 
-extern "C" int nunchux_attnbwd_vc_cuda_prep_codes(const NunchuxVcPrepArgs *a, char *err, int errlen) {
+namespace nunchux::attnbwd::vc {
+namespace {
+
+bool aligned(std::initializer_list<const void *> ptrs) {
+    for (const void *ptr : ptrs) {
+        if (ptr == nullptr || reinterpret_cast<uintptr_t>(ptr) % 16 != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+} // namespace nunchux::attnbwd::vc
+
+extern "C" int nunchux_attnbwd_vc_cuda_prep_operands(const NunchuxVcPrepArgs *a, char *err, int errlen) {
     using namespace nunchux::attnbwd::vc;
     if (a->B <= 0 || a->H <= 0 || a->Sq <= 0 || a->Sk <= 0) {
         return fail(err, errlen, "vc_cuda: bad shape");
     }
-    const void *ptrs[] = {a->qh,
-                          a->kh,
-                          a->rh,
-                          a->out,
-                          a->dout,
-                          a->lse,
-                          a->kq,
-                          a->rq,
-                          a->qq,
-                          a->hq,
-                          a->ek,
-                          a->er,
-                          a->eq,
-                          a->rnorm,
-                          a->dterm,
-                          a->cb8,
-                          a->haux};
-    for (const void *ptr : ptrs) {
-        if (ptr == nullptr || reinterpret_cast<uintptr_t>(ptr) % 16 != 0) {
-            return fail(err, errlen, "vc_cuda: tensor pointers must be non-null and 16-byte aligned");
-        }
+    if (!aligned({a->qh, a->kh, a->rh, a->kq, a->rq, a->qq, a->ek, a->er, a->eq, a->rnorm})) {
+        return fail(err, errlen, "vc_cuda: tensor pointers must be non-null and 16-byte aligned");
     }
     const auto stream = static_cast<cudaStream_t>(a->stream);
     const unsigned bh = unsigned(a->B) * unsigned(a->H);
@@ -1223,6 +1534,83 @@ extern "C" int nunchux_attnbwd_vc_cuda_prep_codes(const NunchuxVcPrepArgs *a, ch
         u4(a->rh), reinterpret_cast<uint4 *>(a->rq), a->er, a->rnorm, a->Sk, a->H, NK);
     vc_prep_tile<<<dim3(unsigned(NQ), bh), kRows, 0, stream>>>(
         u4(a->qh), reinterpret_cast<uint4 *>(a->qq), a->eq, nullptr, a->Sq, a->H, NQ);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? 0 : fail(err, errlen, cudaGetErrorString(e));
+}
+
+extern "C" int nunchux_attnbwd_vc_cuda_prep_model(const NunchuxVcModelArgs *a, char *err, int errlen) {
+    using namespace nunchux::attnbwd::vc;
+    if (a->B <= 0 || a->H <= 0 || a->Sq <= 0 || a->Sk <= 0) {
+        return fail(err, errlen, "vc_cuda: bad shape");
+    }
+    if (a->hb != 0 && a->hb != 32 && a->hb != 64 && a->hb != 128) {
+        return fail(err, errlen, "vc_cuda: the hadamard block must be 0, 32, 64 or 128");
+    }
+    if (!aligned({a->q, a->k, a->v, a->kq, a->rq, a->qq, a->ek, a->er, a->eq, a->rnorm})) {
+        return fail(err, errlen, "vc_cuda: tensor pointers must be non-null and 16-byte aligned");
+    }
+    const auto stream = static_cast<cudaStream_t>(a->stream);
+    const unsigned bh = unsigned(a->B) * unsigned(a->H);
+    const int NQ = int(tiles(a->Sq)), NK = int(tiles(a->Sk));
+    const float gain = a->hb ? 1.f / sqrtf(float(a->hb)) : 1.f;
+    auto u4 = [](const void *ptr) { return static_cast<const uint4 *>(ptr); };
+    auto rot = [&](const void *x, const int64_t *pi, uint8_t *codes, int8_t *exps, float fold, int S, int NT) {
+        const dim3 grid(unsigned(NT), bh);
+        uint4 *dst = reinterpret_cast<uint4 *>(codes);
+        if (a->hb == 0) {
+            vc_prep_rot<0><<<grid, kRows, 0, stream>>>(u4(x), pi, dst, exps, gain, fold, S, a->H, NT);
+        } else if (a->hb == 32) {
+            vc_prep_rot<32><<<grid, kRows, 0, stream>>>(u4(x), pi, dst, exps, gain, fold, S, a->H, NT);
+        } else if (a->hb == 64) {
+            vc_prep_rot<64><<<grid, kRows, 0, stream>>>(u4(x), pi, dst, exps, gain, fold, S, a->H, NT);
+        } else {
+            vc_prep_rot<128><<<grid, kRows, 0, stream>>>(u4(x), pi, dst, exps, gain, fold, S, a->H, NT);
+        }
+    };
+    rot(a->q, nullptr, a->qq, a->eq, a->fold, a->Sq, NQ);
+    rot(a->k, a->pi, a->kq, a->ek, 1.f, a->Sk, NK);
+    vc_prep_val<<<dim3(unsigned(NK), bh), kRows, 0, stream>>>(
+        u4(a->v), a->pi, static_cast<uint16_t *>(a->mu), reinterpret_cast<uint4 *>(a->rq), a->er, a->rnorm, a->Sk, a->H, NK);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? 0 : fail(err, errlen, cudaGetErrorString(e));
+}
+
+extern "C" int nunchux_attnbwd_vc_cuda_kmeans(const NunchuxVcKmeansArgs *a, char *err, int errlen) {
+    using namespace nunchux::attnbwd::vc;
+    if (a->B <= 0 || a->H <= 0 || a->S <= 0 || a->K <= 0 || a->iters <= 0) {
+        return fail(err, errlen, "vc_cuda: bad shape");
+    }
+    if (!aligned({a->v, a->cent, a->label, a->rank, a->hist, a->start, a->pi})) {
+        return fail(err, errlen, "vc_cuda: tensor pointers must be non-null and 16-byte aligned");
+    }
+    const auto stream = static_cast<cudaStream_t>(a->stream);
+    const unsigned bh = unsigned(a->B) * unsigned(a->H);
+    const int NT      = int(tiles(a->S));
+    const auto v      = static_cast<const uint4 *>(a->v);
+    const auto cent   = reinterpret_cast<float4 *>(a->cent);
+    const dim3 rows(unsigned(NT), bh);
+    for (int it = 0; it < a->iters; ++it) {
+        vc_km_assign<<<rows, kRows, 0, stream>>>(v, cent, a->label, a->rank, a->hist, a->S, a->H, NT, a->K);
+        vc_km_offsets<<<bh, kRows, 0, stream>>>(a->hist, a->start, NT, a->K);
+        vc_km_order<<<rows, kRows, 0, stream>>>(a->label, a->rank, a->hist, a->start, a->pi, a->S, NT, a->K);
+        vc_km_update<<<dim3(unsigned(a->K), bh), kRows, 0, stream>>>(v, a->pi, a->start, cent, a->S, a->H, a->K);
+    }
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? 0 : fail(err, errlen, cudaGetErrorString(e));
+}
+
+extern "C" int nunchux_attnbwd_vc_cuda_prep_gradient(const NunchuxVcPrepArgs *a, char *err, int errlen) {
+    using namespace nunchux::attnbwd::vc;
+    if (a->B <= 0 || a->H <= 0 || a->Sq <= 0) {
+        return fail(err, errlen, "vc_cuda: bad shape");
+    }
+    if (!aligned({a->out, a->dout, a->lse, a->hq, a->dterm, a->cb8, a->haux})) {
+        return fail(err, errlen, "vc_cuda: tensor pointers must be non-null and 16-byte aligned");
+    }
+    const auto stream = static_cast<cudaStream_t>(a->stream);
+    const unsigned bh = unsigned(a->B) * unsigned(a->H);
+    const int NQ = int(tiles(a->Sq));
+    auto u4 = [](const void *ptr) { return static_cast<const uint4 *>(ptr); };
     vc_prep_h<<<dim3(unsigned(NQ), bh), kRows, 0, stream>>>(u4(a->dout),
                                                             u4(a->out),
                                                             a->lse,
@@ -1236,6 +1624,10 @@ extern "C" int nunchux_attnbwd_vc_cuda_prep_codes(const NunchuxVcPrepArgs *a, ch
                                                             NQ);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? 0 : fail(err, errlen, cudaGetErrorString(e));
+}
+
+extern "C" int nunchux_attnbwd_vc_cuda_prep_codes(const NunchuxVcPrepArgs *a, char *err, int errlen) {
+    return nunchux_attnbwd_vc_cuda_prep_operands(a, err, errlen) || nunchux_attnbwd_vc_cuda_prep_gradient(a, err, errlen);
 }
 
 extern "C" int nunchux_attnbwd_vc_cuda_prep_records(const NunchuxVcPrepArgs *a, char *err, int errlen) {
@@ -1355,6 +1747,487 @@ extern "C" int nunchux_attnbwd_vc_cuda_bwd(const NunchuxVcBwdArgs *a, char *err,
         return fail(err, errlen, cudaGetErrorString(e));
     }
     return 0;
+}
+
+// ====================================================================== forward
+//
+// The forward of the same attention on the same tensor core. One program per 128 queries (the TMEM lanes); it
+// visits every 128-key tile once:
+//
+//     SC  = Q^ K^T                     kind::f8f6f4, both tiles K-major
+//     O  += W R^                       kind::mxf8f6f4, A = the probability bytes in TMEM with the ExpCast scale
+//                                      2^(ceil - ref) of every (query, 32 keys) as its block scale, B = the R^
+//                                      tile read MN-major
+//     D   = W 1                        the row sums of the item, from the same bytes and scales against a tile of
+//                                      ones: the threads never decode a byte
+//     O  += rowsum(W) mu               one more K block, two items later: the row sum as three E4M3 digits (12
+//                                      bits) against three digits of the block mean, exact in bf16
+//
+// What an item leaves in TMEM and in the scale tiles exists twice and items alternate, so the threads write
+// item t while the tensor core is still on item t - 1: neither waits for the other.
+//
+// ``ref`` is the ceiling of the largest score a query has met, raised lazily: the block scales are powers of two
+// against it, and only a key tile more than 2^64 above it moves it (the row of the accumulator is then rescaled
+// by the power of two, between two products).
+
+namespace nunchux::attnbwd::vc {
+namespace {
+
+constexpr int kFwdIssuer  = kCompute;      // lane 0 of this warp issues the scores,
+constexpr int kFwdIssuerO = kCompute + 32; // of this one the products into the output,
+constexpr int kFwdLoader  = kCompute + 64; // and this thread the TMA loads
+constexpr int kFwdThreads = kCompute + 96;
+constexpr int kFwdStages = 4;                   // visiting key tiles in shared memory at a time
+constexpr int kMuRows     = 32;                  // K rows of the block-mean digits: row k holds digit k % 3
+constexpr int kFwdRec     = kMuRows * kD + 16;   // a key tile's record: the digit tile, then ek, er, emu
+constexpr int kFwdRecs    = 8;                   // records in shared memory: a mean term is issued two items late
+// TMEM columns: scores, the output accumulator, then what an item writes, twice (items alternate, so no thread
+// waits for the item before): its row sums (16 equal columns), the scale zones of its bytes and of its digits,
+// the digits (8 columns: 9 bytes and zeros), the bytes (8 columns a 32-key group). F_ZB: scales 2^0.
+constexpr uint32_t F_S = 0, F_O = 128, F_D = 256, F_ZA = 288, F_ZB = 296, F_ZC = 300, F_MD = 320, F_PB = 352;
+constexpr float kLn2 = 0.6931471805599453f;
+
+__device__ __forceinline__ uint32_t tmem_ld1(uint32_t taddr) {
+    uint32_t r;
+    asm volatile("tcgen05.ld.sync.aligned.32x32b.x1.b32 {%0}, [%1];\n" : "=r"(r) : "r"(taddr) : "memory");
+    return r;
+}
+__device__ __forceinline__ void tmem_st4(uint32_t taddr, const uint32_t *r) {
+    asm volatile("tcgen05.st.sync.aligned.32x32b.x4.b32 [%0], {%1, %2, %3, %4};\n" ::"r"(taddr),
+                 "r"(r[0]),
+                 "r"(r[1]),
+                 "r"(r[2]),
+                 "r"(r[3])
+                 : "memory");
+}
+/** @brief The value of an E4M3 code. */
+__device__ __forceinline__ float e4m3_value(uint32_t code) {
+    return as_f(e4m3x2_to_bf16x2(code) << 16);
+}
+/** @brief ``x`` as three E4M3 codes whose values sum to it (to 12 bits), the leading one first. */
+__device__ __forceinline__ void digits3(float x, uint32_t *d) {
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        d[i] = e4m3x4(x, 0.f, 0.f, 0.f) & 0xffu;
+        x -= e4m3_value(d[i]);
+    }
+}
+
+/**
+ * @brief A row sum as the A operand of its mean term: three digits under the sum's own exponent (byte 3 i + j
+ * is digit i, against digit j of the mean in row 3 i + j of the digit tile), and the scale code of the block.
+ */
+__device__ __forceinline__ void row_sum_digits(float mass, int emu, uint32_t taddr, uint8_t *code) {
+    const int es = tile_exp(mass);
+    uint32_t d[3];
+    digits3(mass * pow2i(-es), d);
+    const uint32_t dg[4] = {d[0] * 0x010101u | (d[1] << 24), d[1] * 0x0101u | (d[2] * 0x01010000u), d[2], 0u};
+    tmem_st4(taddr, dg);
+    tmem_wait_st();
+    *code = uint8_t(sf_code(127 + es + emu));
+}
+
+struct FwdParams {
+    CUtensorMap tqq, tkq, trq; // uint8 [BH, rows, 128], box 128 x 128
+    CUtensorMap tout;          // bf16 [B, Sq, H, D], box 128 rows x 64 columns
+    const uint8_t *rec;        // [BH, NK, kFwdRec]
+    const int8_t *eq;          // [BH, NQ]
+    float *lse;                // [B, H, Sq]
+    int32_t B, H, Sq, Sk, NQ, NK, smooth;
+};
+
+struct FwdRec {
+    alignas(1024) uint8_t mu[kMuRows * kD];
+    int8_t aux[16];
+};
+
+struct FwdSmem {
+    alignas(1024) uint8_t xq[kTile8];          // owner: Q^ codes
+    alignas(1024) uint8_t yk[kFwdStages][kTile8]; // visiting: K^ codes
+    alignas(1024) uint8_t yr[kFwdStages][kTile8]; // visiting: R^ codes
+    FwdRec rec[kFwdRecs];                         // visiting: the tile's record
+    alignas(1024) uint8_t outb[2 * kPanel];    // the output on its way out: a bf16 tile of two panels
+    alignas(128) uint8_t sfp[2][kSf];          // scale tiles the compute threads write per item: the bytes,
+    alignas(128) uint8_t sfm[2][kSf];          // the row-sum digits
+    alignas(128) uint8_t ones[kSf];            // 2^0 everywhere
+    alignas(1024) uint8_t one8[32 * kD];       // E4M3 1.0 everywhere: 32 K rows of the second operand of D
+    alignas(16) float den[kRows];              // the row sums
+    float top[2][2][kRows];                    // an item's largest group ceiling in each column half (items alternate)
+    uint64_t bar_sc;                           // issuer: scores of an item are in TMEM
+    uint64_t bar_rd;                           // compute: the scores of an item are in registers
+    uint64_t bar_m;                            // compute: both halves of ``top`` are written
+    uint64_t bar_p;                            // compute: the item's bytes and the previous item's digits are in TMEM
+    uint64_t bar_pv[2];                        // issuer: the item has accumulated (items alternate)
+    uint64_t tbar_x;                           // TMA of the owner tile
+    uint64_t tbar_y[kFwdStages];                  // TMA of a visiting stage
+    uint32_t tmem_base;
+};
+static_assert(sizeof(FwdSmem) <= 232448, "the program must fit the 227 KB shared-memory limit");
+
+/** @brief One query tile (128 queries) against every key tile: its rows of the output and of the LSE. */
+__global__ void __launch_bounds__(kFwdThreads, 1) vc_fwd_main(const __grid_constant__ FwdParams p) {
+    extern __shared__ __align__(1024) uint8_t raw[];
+    FwdSmem &sm   = *reinterpret_cast<FwdSmem *>(raw);
+    const int tid = threadIdx.x, warp = tid >> 5;
+    const int c = blockIdx.x, bh = blockIdx.y;
+    const int n_items = p.NK;
+
+    if (warp == 0) {
+        tmem_alloc(&sm.tmem_base, kTmemCols);
+        tmem_relinquish();
+    }
+    if (tid == kFwdIssuer) {
+        mbar_init(&sm.bar_sc, 1);
+        mbar_init(&sm.bar_rd, kCompute);
+        mbar_init(&sm.bar_m, kCompute);
+        mbar_init(&sm.bar_p, kCompute);
+        mbar_init(&sm.bar_pv[0], 1);
+        mbar_init(&sm.bar_pv[1], 1);
+        mbar_init(&sm.tbar_x, 1);
+#pragma unroll
+        for (int s = 0; s < kFwdStages; ++s) {
+            mbar_init(&sm.tbar_y[s], 1);
+        }
+    }
+    if (tid < kSf / 4) {
+        reinterpret_cast<uint32_t *>(sm.ones)[tid] = 0x7f7f7f7fu; // UE8M0 127 = 2^0
+    }
+    if (tid < kCompute) {
+        reinterpret_cast<uint4 *>(sm.one8)[tid] = make_uint4(0x38383838u, 0x38383838u, 0x38383838u, 0x38383838u);
+    }
+    fence_async_shared();
+    __syncthreads();
+    const uint32_t tm = sm.tmem_base;
+
+    // Barriers both roles pass, in order: S1 owner tile in, S2 row sums staged, S3 output staged, S4 stored.
+    if (tid >= kCompute) {
+        // ---------------------------------------------------------------- service: two issuing warps, the loader
+        const uint32_t fire = (tid & 31) == 0;
+        auto issue          = [&](int t) { // key tile t into its stage
+            const int st = t % kFwdStages;
+            mbar_expect_tx(&sm.tbar_y[st], 2 * kTile8 + kFwdRec);
+            tma_load_3d(&p.tkq, sm.yk[st], &sm.tbar_y[st], 0, t * kRows, bh);
+            tma_load_3d(&p.trq, sm.yr[st], &sm.tbar_y[st], 0, t * kRows, bh);
+            bulk_load(&sm.rec[t % kFwdRecs], p.rec + (int64_t(bh) * p.NK + t) * kFwdRec, kFwdRec, &sm.tbar_y[st]);
+        };
+        if (tid == kFwdLoader) {
+            mbar_expect_tx(&sm.tbar_x, kTile8);
+            tma_load_3d(&p.tqq, sm.xq, &sm.tbar_x, 0, c * kRows, bh);
+            for (int t = 0; t < min(kFwdStages, n_items); ++t) {
+                issue(t);
+            }
+        }
+        mbar_wait(&sm.tbar_x, 0);
+        __syncthreads(); // S1
+        constexpr uint32_t kT16 = kTile8 >> 4, kR16 = sizeof(FwdRec) >> 4;
+        if (warp == (kFwdIssuer >> 5)) {
+            // ---- the scores, one item ahead of the threads
+            const uint32_t a_xq = a16_of(sm.xq), a_yk = a16_of(sm.yk);
+            VC_PT_BEGIN
+            for (int t = 0; t < n_items; ++t) {
+                const int st = t % kFwdStages;
+                if (t > 0) {
+                    mbar_wait(&sm.bar_rd, (t - 1) & 1); // the threads have read the scores before these
+                }
+                VC_PT(0)
+                mbar_wait(&sm.tbar_y[st], (t / kFwdStages) & 1);
+                VC_PT(1)
+#pragma unroll
+                for (int kb = 0; kb < 4; ++kb) { // S2 = Q^ K^T
+                    mma_f8(fire, tm + F_S, desc_k(a_xq, kb), desc_k(a_yk + st * kT16, kb), idesc_f8(0, 0), kb > 0);
+                }
+                mma_commit(fire, &sm.bar_sc);
+                VC_PT(2)
+            }
+            VC_PT_END(fire, 40)
+        } else if (warp == (kFwdIssuerO >> 5)) {
+            // ---- the products of an item's bytes; with them, the mean term of the item two before
+            const uint32_t a_yr = a16_of(sm.yr), a_mu = a16_of(sm.rec);
+            const uint64_t d_one = desc_mn(a16_of(sm.one8), 0);
+            cp_scale(fire, tm + F_ZB, sf_desc(a16_of(sm.ones))); // the second operand's scales are 2^0 throughout
+            VC_PT_BEGIN
+            for (int t = 0; t < n_items + 2; ++t) { // the last two rounds: only mean terms
+                const uint32_t b = t & 1, za = tm + F_ZA + 4 * b, zc = tm + F_ZC + 4 * b;
+                mbar_wait(&sm.bar_p, b);
+                VC_PT(0)
+                fence_async_shared();
+                if (t < n_items) {
+                    cp_scale(fire, za, sf_desc(a16_of(sm.sfp[b])));
+#pragma unroll
+                    for (int kb = 0; kb < 4; ++kb) {
+                        const uint32_t bytes = tm + F_PB + 32 * b + 8 * kb;
+                        // O += W R^: the R^ tile read MN-major; D = W 1, 16 columns wide
+                        mma_mx_t(fire, tm + F_O, bytes, desc_mn(a_yr + (t % kFwdStages) * kT16, kb), idesc_mx(0, 1, kb), za, tm + F_ZB, t > 0 || kb > 0);
+                        mma_mx_t(fire, tm + F_D + 16 * b, bytes, d_one, (idesc_mx(0, 1, kb) & ~(0x3fu << 17)) | (2u << 17), za, tm + F_ZB, kb > 0);
+                    }
+                }
+                if (p.smooth && t > 1) { // O += rowsum(W) mu of item t - 2
+                    cp_scale(fire, zc, sf_desc(a16_of(sm.sfm[b])));
+                    mma_mx_t(fire, tm + F_O, tm + F_MD + 8 * b, desc_mn(a_mu + ((t - 2) % kFwdRecs) * kR16, 0), idesc_mx(0, 1, 0), zc, tm + F_ZB, 1);
+                }
+                mma_commit(fire, &sm.bar_pv[b]);
+                VC_PT(1)
+            }
+            VC_PT_END(fire, 48)
+        } else if (tid == kFwdLoader) {
+            for (int t = kFwdStages; t < n_items; ++t) {
+                mbar_wait(&sm.bar_pv[t & 1], ((t - kFwdStages) >> 1) & 1); // its products have accumulated: the stage is free
+                issue(t);
+            }
+        }
+        __syncthreads(); // S2
+        __syncthreads(); // S3
+        if (tid == kFwdIssuer) {
+            tma_store_4d(&p.tout, sm.outb, 0, bh % p.H, c * kRows, bh / p.H);
+            tma_store_4d(&p.tout, sm.outb + kPanel, 64, bh % p.H, c * kRows, bh / p.H);
+            bulk_commit();
+            bulk_wait_all();
+        }
+        __syncthreads(); // S4
+    } else {
+        // ---------------------------------------------------------------- compute: the bytes and the row sums
+        const int row = tid & 127, g = tid >> 7;        // TMEM lane = query row; column half
+        const int lane = tid & 31, jq = (tid >> 5) & 3; // lane of the warp; the warp's 32-query block
+        const int eq = int(p.eq[int64_t(bh) * p.NQ + c]);
+        if (g == 0) {
+            const uint32_t z[4] = {};
+            tmem_st4(tm + F_MD + 4, z); // the digit columns no thread writes stay zero
+            tmem_st4(tm + F_MD + 12, z);
+            tmem_wait_st();
+        }
+        __syncthreads(); // S1
+        int er_h[2] = {}, emu_h[2] = {}; // of the item two before: the exponents of its R^ tile and of its block mean
+        int ref   = 0;   // the row's reference: within 64 of the ceiling of its largest score so far
+        float den = 0.f, carry = 1.f; // the row sum so far, in units of 2^(ref - 7); the round before's ``shrink``
+        VC_PT_BEGIN
+        for (int t = 0; t < n_items + 2; ++t) { // the last two rounds: only the row sums of the last two items
+            const int b = t & 1; // the round's buffers
+            uint32_t w[16], codes = 0;
+            int er = 0, emu = 0;
+            float shrink = 1.f; // what the row has accumulated is multiplied by it when the reference moves
+            if (t < n_items) {
+                mbar_wait(&sm.bar_sc, b);
+                VC_PT(0)
+                const int8_t *aux = sm.rec[t % kFwdRecs].aux;
+                const int ek      = int(aux[0]);
+                er = int(aux[1]), emu = int(aux[2]);
+                const float m8  = pow2i(eq + ek + 3);
+                const float2 m2 = make_float2(m8, m8);
+                const int live  = p.Sk - t * kRows - 64 * g; // keys of this half inside the sequence
+                // ---- the raw scores (S2 = raw * 2^(eq + ek)) and the ceiling of each 32-key group's largest
+                uint32_t s[64];
+                tmem_ld32(s, tm + F_S + 64 * g);
+                tmem_ld32(s + 32, tm + F_S + 64 * g + 32);
+                tmem_wait_ld();
+                mbar_arrive(&sm.bar_rd);
+                if (live < 64) { // the last key tile: columns past the end of the sequence
+#pragma unroll
+                    for (int x = 0; x < 64; ++x) {
+                        s[x] = x < live ? s[x] : __float_as_uint(kNegBig);
+                    }
+                }
+                float cm[2];
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    float mx = kNegBig;
+#pragma unroll
+                    for (int x = 0; x < 32; x += 4) {
+                        const uint32_t *r = s + 32 * cc + x;
+                        mx = fmaxf(fmaxf(mx, fmaxf(as_f(r[0]), as_f(r[1]))), fmaxf(as_f(r[2]), as_f(r[3])));
+                    }
+                    cm[cc] = fmaxf(ceilf(mx * m8 * 0.125f), -1.0e6f);
+                }
+                sm.top[b][g][row] = fmaxf(cm[0], cm[1]);
+                mbar_arrive(&sm.bar_m);
+                VC_PT(1)
+                // ---- the bytes rne(8 S2 + 8 (7 - ceil) + 55.65), a 32-key group at a time
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    const float pb   = live <= 32 * cc ? kNegBig : 8.f * (7.f - cm[cc]) + 55.65f;
+                    const float2 pb2 = make_float2(pb, pb);
+#pragma unroll
+                    for (int x = 0; x < 8; ++x) {
+                        const uint32_t *r = s + 32 * cc + 4 * x;
+                        const float2 v0   = __ffma2_rn(make_float2(as_f(r[0]), as_f(r[1])), m2, pb2);
+                        const float2 v1   = __ffma2_rn(make_float2(as_f(r[2]), as_f(r[3])), m2, pb2);
+                        w[8 * cc + x]     = f2ip_u8x4(v0.x, v0.y, v1.x, v1.y);
+                    }
+                }
+                // ---- the reference (both halves see the row's largest ceiling) and the block exponents
+                VC_PT(2)
+                mbar_wait(&sm.bar_m, b);
+                VC_PT(3)
+                const int top = int(fminf(fmaxf(sm.top[b][0][row], sm.top[b][1][row]), 1.0e6f));
+                if (t == 0) {
+                    ref = top;
+                } else if (top > ref + 64) {
+                    shrink = ref - top < -126 ? 0.f : pow2i(ref - top);
+                    ref    = top;
+                }
+                const int e0 = live <= 0 ? 0 : max(int(cm[0]) - ref, -110), e1 = live <= 32 ? 0 : max(int(cm[1]) - ref, -110);
+                codes = sf_code(127 + e0 + er) | (sf_code(127 + e1 + er) << 8);
+            }
+            VC_PT(4)
+            if (t > 0) {
+                mbar_wait(&sm.bar_p, b ^ 1); // every thread has arrived for the round before: arrivals never mix
+            }
+            if (t > 1) {
+                mbar_wait(&sm.bar_pv[b], ((t - 2) >> 1) & 1); // item t - 2 has left this round's buffers
+            }
+            VC_PT(5)
+            if (g == 0) {
+                if (t > 1) { // the row sum of item t - 2 is in D: its digits, for its mean term
+                    // D carries the R^ exponent; the row has been rescaled since by the last two rounds
+                    const float mass = as_f(tmem_ld1(tm + F_D + 16 * b)) * pow2i(-er_h[b]) * carry * shrink;
+                    tmem_wait_ld();
+                    den = den * shrink + mass;
+                    if (p.smooth) {
+                        row_sum_digits(mass, emu_h[b], tm + F_MD + 8 * b, &sm.sfm[b][lane * 16 + jq * 4]);
+                    }
+                }
+                er_h[b] = er, emu_h[b] = emu, carry = shrink;
+            }
+            if (__any_sync(0xffffffffu, shrink != 1.f)) { // rare: a lane's reference moved
+                mbar_wait(&sm.bar_pv[b ^ 1], ((t - 1) >> 1) & 1); // nothing is accumulating
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    uint32_t a[32];
+                    tmem_ld32(a, tm + F_O + 64 * g + 32 * cc);
+                    tmem_wait_ld();
+#pragma unroll
+                    for (int x = 0; x < 32; ++x) {
+                        a[x] = __float_as_uint(as_f(a[x]) * shrink);
+                    }
+                    tmem_st16(tm + F_O + 64 * g + 32 * cc, a);
+                    tmem_st16(tm + F_O + 64 * g + 32 * cc + 16, a + 16);
+                }
+                tmem_wait_st();
+            }
+            if (t < n_items) {
+                tmem_st16(tm + F_PB + 32 * b + 16 * g, w);
+                tmem_wait_st();
+                // a scale code for (row, K block) sits at (row % 32) * 16 + (row / 32) * 4 + block
+                *reinterpret_cast<uint16_t *>(sm.sfp[b] + lane * 16 + jq * 4 + 2 * g) = uint16_t(codes);
+            }
+            fence_async_shared();
+            mbar_arrive(&sm.bar_p);
+            VC_PT(6)
+        }
+        VC_PT_END(tid == 0, 32)
+        mbar_wait(&sm.bar_pv[n_items & 1], (n_items >> 1) & 1);
+        mbar_wait(&sm.bar_pv[(n_items + 1) & 1], ((n_items + 1) >> 1) & 1);
+        if (g == 0) {
+            sm.den[row] = den;
+        }
+        __syncthreads(); // S2
+        const float total = sm.den[row], inv = 1.f / total;
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc) { // the output: bf16, staged as a swizzled tile of two panels
+            uint32_t a[32], o[16];
+            tmem_ld32(a, tm + F_O + 64 * g + 32 * cc);
+            tmem_wait_ld();
+#pragma unroll
+            for (int x = 0; x < 16; ++x) {
+                o[x] = pack2(as_f(a[2 * x]) * inv, as_f(a[2 * x + 1]) * inv);
+            }
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                *reinterpret_cast<uint4 *>(sm.outb + tile_off(row, 8 * g + 4 * cc + x)) =
+                    make_uint4(o[4 * x], o[4 * x + 1], o[4 * x + 2], o[4 * x + 3]);
+            }
+        }
+        if (g == 0 && c * kRows + row < p.Sq) {
+            p.lse[int64_t(bh) * p.Sq + c * kRows + row] = logf(total) + float(ref - 7) * kLn2;
+        }
+        fence_async_shared();
+        __syncthreads(); // S3
+        __syncthreads(); // S4
+        if (warp == 0) {
+            tmem_dealloc(tm, kTmemCols);
+        }
+    }
+}
+
+/**
+ * @brief A key tile's record: the block mean as three E4M3 digits under one exponent (row k of the digit tile
+ * is digit k % 3), and the tile's exponents. Grid ``(NK, B * H)``, thread = channel.
+ */
+__global__ void __launch_bounds__(kD)
+    vc_prep_mu(const uint16_t *mu, const int8_t *ek, const int8_t *er, uint8_t *rec, int H, int NK) {
+    __shared__ uint32_t smx[4];
+    const int ch = threadIdx.x, t = blockIdx.x, bh = blockIdx.y;
+    const uint32_t v = mu ? mu[((int64_t(bh / H) * NK + t) * H + bh % H) * kD + ch] : 0u;
+    uint32_t mx      = __reduce_max_sync(0xffffffffu, v & 0x7fffu);
+    if ((ch & 31) == 0) {
+        smx[ch >> 5] = mx;
+    }
+    __syncthreads();
+    mx          = max(max(smx[0], smx[1]), max(smx[2], smx[3]));
+    const int e = tile_exp(bf_lo(mx));
+    uint32_t d[3];
+    digits3(bf_lo(v) * pow2i(-e), d);
+    uint8_t *dst = rec + (int64_t(bh) * NK + t) * kFwdRec;
+#pragma unroll
+    for (int k = 0; k < kMuRows; ++k) {
+        dst[tile8_off(k, ch >> 4) + (ch & 15)] = uint8_t(d[k % 3]);
+    }
+    if (ch < 16) {
+        const int64_t at          = int64_t(bh) * NK + t;
+        dst[kMuRows * kD + ch] = uint8_t(ch == 0 ? ek[at] : ch == 1 ? er[at] : ch == 2 ? e : 0);
+    }
+}
+
+} // namespace
+} // namespace nunchux::attnbwd::vc
+
+extern "C" int nunchux_attnbwd_vc_cuda_fwd(const NunchuxVcFwdArgs *a, char *err, int errlen) {
+    using namespace nunchux::attnbwd::vc;
+    if (a->B <= 0 || a->H <= 0 || a->Sq <= 0 || a->Sk <= 0) {
+        return fail(err, errlen, "vc_cuda: bad shape");
+    }
+    if (!aligned({a->qq, a->kq, a->rq, a->eq, a->ek, a->er, a->rec, a->out, a->lse})) {
+        return fail(err, errlen, "vc_cuda: tensor pointers must be non-null and 16-byte aligned");
+    }
+    int device = 0, major = 0;
+    cudaError_t e = cudaGetDevice(&device);
+    if (e == cudaSuccess) {
+        e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    }
+    if (e == cudaSuccess && major != 10) {
+        return fail(err, errlen, "vc_cuda: needs an sm_100 / sm_103 device (tcgen05)");
+    }
+    if (e == cudaSuccess) { // more shared memory than the default limit (idempotent, so set on every call)
+        e = cudaFuncSetAttribute(vc_fwd_main, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(FwdSmem)));
+    }
+    if (e != cudaSuccess) {
+        return fail(err, errlen, cudaGetErrorString(e));
+    }
+    const uint64_t BH = uint64_t(a->B) * uint64_t(a->H), NQ = uint64_t(tiles(a->Sq)), NK = uint64_t(tiles(a->Sk));
+    FwdParams p{};
+    p.rec = a->rec, p.eq = a->eq, p.lse = a->lse;
+    p.B = a->B, p.H = a->H, p.Sq = a->Sq, p.Sk = a->Sk, p.NQ = int32_t(NQ), p.NK = int32_t(NK);
+    p.smooth = a->mu != nullptr;
+    {
+        const uint32_t b8[3] = {128, kRows, 1};
+        auto map8            = [&](CUtensorMap *m, const void *ptr, uint64_t rows) {
+            const uint64_t d[3] = {128, rows, BH};
+            const uint64_t s[2] = {128, rows * 128};
+            return encode_map(m, CU_TENSOR_MAP_DATA_TYPE_UINT8, ptr, 3, d, s, b8);
+        };
+        const uint64_t d4[4] = {kD, uint64_t(a->H), uint64_t(a->Sq), uint64_t(a->B)};
+        const uint64_t s4[3] = {2 * kD, uint64_t(a->H) * 2 * kD, uint64_t(a->Sq) * a->H * 2 * kD};
+        const uint32_t b4[4] = {64, 1, kRows, 1};
+        if (!(map8(&p.tqq, a->qq, NQ * kRows) && map8(&p.tkq, a->kq, NK * kRows) && map8(&p.trq, a->rq, NK * kRows) &&
+              encode_map(&p.tout, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a->out, 4, d4, s4, b4))) {
+            return fail(err, errlen, "vc_cuda: cuTensorMapEncodeTiled failed");
+        }
+    }
+    const auto stream = static_cast<cudaStream_t>(a->stream);
+    vc_prep_mu<<<dim3(unsigned(NK), unsigned(BH)), kD, 0, stream>>>(
+        static_cast<const uint16_t *>(a->mu), a->ek, a->er, a->rec, a->H, int(NK));
+    vc_fwd_main<<<dim3(unsigned(NQ), unsigned(BH)), kFwdThreads, sizeof(FwdSmem), stream>>>(p);
+    e = cudaGetLastError();
+    return e == cudaSuccess ? 0 : fail(err, errlen, cudaGetErrorString(e));
 }
 
 #ifdef VC_PROF

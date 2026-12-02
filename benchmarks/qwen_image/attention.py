@@ -6,26 +6,31 @@ from pathlib import Path
 import torch
 
 
-def apply_unpadded(method, query, key, value, mask, density):
+def apply_unpadded(method, query, key, value, mask, density, grouping=None):
     assert query.shape == key.shape == value.shape and query.ndim == 4
     assert query.shape[0] == 1, "The single-prompt study has batch size one."
     if mask is None:
-        return apply_method(method, query, key, value, density)
+        return apply_method(method, query, key, value, density, grouping)
     assert mask.shape == (1, 1, 1, query.shape[1]) and mask.dtype == torch.bool
     # Qwen supplies a key validity mask. Invalid text slots are padding and never contribute to the loss.
     positions = mask[0, 0, 0].nonzero(as_tuple=True)[0]
     assert positions.numel() > 0
     args = [x.index_select(1, positions) for x in (query, key, value)]
-    output = apply_method(method, *args, density)
+    output = apply_method(method, *args, density, grouping)
     return torch.zeros_like(query).index_copy(1, positions, output)
 
 
-def apply_method(method, query, key, value, density):
+def apply_method(method, query, key, value, density, grouping=None):
     q, k, v = (x.contiguous() for x in (query, key, value))
     if method == "vc":
         from nunchux.attnbwd.backends.vc_triton import vc_attention
 
         return vc_attention(q, k, v, block_size=128)
+    if method == "vc-cuda":
+        from nunchux.attnbwd.vc import vc_attention
+
+        # The fp64 forward model overflows on Qwen's largest scores; the FP8 kernel rescales.
+        return vc_attention(q, k, v, grouping=grouping, fwd="cuda")
     from proposal_baselines import baseline_attention
 
     return baseline_attention(method, q, k, v, density=density)
@@ -40,6 +45,11 @@ class QwenDispatch:
         self.expected_layers = expected_layers
         self.calls = 0
         self.fixture_sigma = None
+        self.groupings = None  # vc-cuda: one reused value grouping per layer
+        if method == "vc-cuda":
+            from nunchux.attnbwd.vc import ValueGrouping
+
+            self.groupings = [ValueGrouping(kernel=True) for _ in range(expected_layers)]
 
     def __call__(
         self, query, key, value, *, attn_mask, dropout_p, is_causal, backend, parallel_config
@@ -74,7 +84,8 @@ class QwenDispatch:
             torch.save(fixture, self.fixture_path)
             self.fixture_sigma = None
         self.calls += 1
-        return apply_unpadded(self.method, query, key, value, attn_mask, self.density)
+        grouping = self.groupings[layer] if self.groupings else None
+        return apply_unpadded(self.method, query, key, value, attn_mask, self.density, grouping)
 
 
 @contextmanager

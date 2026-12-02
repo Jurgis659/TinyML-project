@@ -7,7 +7,18 @@ import torch
 PROPOSAL_METHODS = ("vc", "fa2", "sparse-fa4", "pisa-fa4")
 SPARSE = ("sparse-fa4", "pisa-fa4", "pisa-single")
 SAGE = "sagebwd-study"
-METHODS = (*PROPOSAL_METHODS, "dense-fa4", "pisa-single", SAGE, "fp32", "bf16-control")
+VC_CUDA = "vc-cuda"
+VC_CUDA_REUSE = "vc-cuda-reuse"
+METHODS = (
+    *PROPOSAL_METHODS,
+    VC_CUDA,
+    VC_CUDA_REUSE,
+    "dense-fa4",
+    "pisa-single",
+    SAGE,
+    "fp32",
+    "bf16-control",
+)
 
 
 def dense_reference(q, k, v):
@@ -38,6 +49,19 @@ def attention(method, density, *, reference=False, choices=None):
         else:
             from nunchux.attnbwd.backends.vc_triton import vc_attention as impl
         return partial(impl, **choices)
+    if method == VC_CUDA:
+        # FP8 tensor-core forward and backward; the surrogate is the straight-through graph in fp64.
+        # Both sides run the same torch k-means on every call, so they share the value order.
+        from nunchux.attnbwd import vc
+
+        return vc.vc_attention_ste if reference else partial(vc.vc_attention, fwd="cuda")
+    if method == VC_CUDA_REUSE:
+        # The paper's schedule: the grouping of this call site is reused, k-means (CUDA kernels,
+        # warm) every fourth call. Its value order is its own, so it has no matched surrogate.
+        from nunchux.attnbwd import vc
+
+        assert not reference, "A reused grouping has no matched surrogate."
+        return partial(vc.vc_attention, fwd="cuda", grouping=vc.ValueGrouping(kernel=True))
     if method == SAGE:
         from nunchux.attnbwd.backends import sagebwd_reconstruction as sage
 
