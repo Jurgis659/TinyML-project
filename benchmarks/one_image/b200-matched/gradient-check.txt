@@ -1,0 +1,4 @@
+dQ relative L2 error against fp32 autograd: 0.002240
+dK relative L2 error against fp32 autograd: 0.002459
+dV relative L2 error against fp32 autograd: 0.002421
+PASS: true single-pass PiSA CUDA backward and two-block evaluation

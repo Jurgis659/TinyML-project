@@ -1,0 +1,495 @@
+{
+  "implementation": "Independent SageBwd Algorithms 1/2 reconstruction",
+  "device": "NVIDIA B200",
+  "torch": "2.14.0+cu130",
+  "cases": [
+    {
+      "case": "normal",
+      "storage_dtype": "torch.bfloat16",
+      "shape_q": [
+        1,
+        128,
+        2,
+        64
+      ],
+      "shape_k": [
+        1,
+        128,
+        2,
+        64
+      ],
+      "quantization_vs_dense_fp64": {
+        "out": {
+          "abs_max": 0.0145867175784367,
+          "relative_l2": 0.019071757361085965,
+          "cosine": 0.999818260960069
+        },
+        "dQ": {
+          "abs_max": 0.022656500216088005,
+          "relative_l2": 0.03821333951466599,
+          "cosine": 0.9992701428469084
+        },
+        "dK": {
+          "abs_max": 0.02241855754635802,
+          "relative_l2": 0.037831857830894294,
+          "cosine": 0.9992844471905967
+        },
+        "dV": {
+          "abs_max": 0.024635602357169523,
+          "relative_l2": 0.03396665941679523,
+          "cosine": 0.9994241226426692
+        }
+      },
+      "kernel_vs_reference": {
+        "out": {
+          "abs_max": 0.005859375,
+          "relative_l2": 0.0016857890951450791,
+          "cosine": 0.9999985790666382
+        },
+        "dQ": {
+          "abs_max": 0.0068359375,
+          "relative_l2": 0.0023261604123593206,
+          "cosine": 0.9999972944887436
+        },
+        "dK": {
+          "abs_max": 0.00537109375,
+          "relative_l2": 0.0023373708165203427,
+          "cosine": 0.9999972684374299
+        },
+        "dV": {
+          "abs_max": 0.0078125,
+          "relative_l2": 0.0027791171054815955,
+          "cosine": 0.9999961474320233
+        }
+      },
+      "bitwise_repeat": true
+    },
+    {
+      "case": "tails",
+      "storage_dtype": "torch.bfloat16",
+      "shape_q": [
+        1,
+        97,
+        2,
+        64
+      ],
+      "shape_k": [
+        1,
+        121,
+        2,
+        64
+      ],
+      "quantization_vs_dense_fp64": {
+        "out": {
+          "abs_max": 0.014527385927649072,
+          "relative_l2": 0.01805965137050615,
+          "cosine": 0.9998369609541635
+        },
+        "dQ": {
+          "abs_max": 0.027476950214762486,
+          "relative_l2": 0.03810753072654329,
+          "cosine": 0.9992736451852761
+        },
+        "dK": {
+          "abs_max": 0.03313635155233785,
+          "relative_l2": 0.03786874166478365,
+          "cosine": 0.9992827499383026
+        },
+        "dV": {
+          "abs_max": 0.01764396045054213,
+          "relative_l2": 0.03265300139145314,
+          "cosine": 0.9994670723362578
+        }
+      },
+      "kernel_vs_reference": {
+        "out": {
+          "abs_max": 0.00390625,
+          "relative_l2": 0.0006172594050662973,
+          "cosine": 0.9999998095593857
+        },
+        "dQ": {
+          "abs_max": 0.00787353515625,
+          "relative_l2": 0.0028277533418803757,
+          "cosine": 0.9999960051737591
+        },
+        "dK": {
+          "abs_max": 0.0098876953125,
+          "relative_l2": 0.0027971218252893786,
+          "cosine": 0.9999960907937706
+        },
+        "dV": {
+          "abs_max": 9.5367431640625e-07,
+          "relative_l2": 6.634714442094878e-08,
+          "cosine": 0.999999999999998
+        }
+      },
+      "bitwise_repeat": true
+    },
+    {
+      "case": "peaked",
+      "storage_dtype": "torch.bfloat16",
+      "shape_q": [
+        1,
+        128,
+        2,
+        64
+      ],
+      "shape_k": [
+        1,
+        128,
+        2,
+        64
+      ],
+      "quantization_vs_dense_fp64": {
+        "out": {
+          "abs_max": 0.7350086577359601,
+          "relative_l2": 0.05594699247097322,
+          "cosine": 0.9984339376310727
+        },
+        "dQ": {
+          "abs_max": 1.378451057631322,
+          "relative_l2": 0.14257266974233618,
+          "cosine": 0.9907347874561303
+        },
+        "dK": {
+          "abs_max": 1.1577410253201599,
+          "relative_l2": 0.14449738551986582,
+          "cosine": 0.9902855929303723
+        },
+        "dV": {
+          "abs_max": 0.5538417251332741,
+          "relative_l2": 0.0552884640374175,
+          "cosine": 0.9984708222173887
+        }
+      },
+      "kernel_vs_reference": {
+        "out": {
+          "abs_max": 0.0390625,
+          "relative_l2": 0.0013321357029901528,
+          "cosine": 0.9999991128023582
+        },
+        "dQ": {
+          "abs_max": 0.21875,
+          "relative_l2": 0.007677482208564785,
+          "cosine": 0.9999712081428098
+        },
+        "dK": {
+          "abs_max": 0.203125,
+          "relative_l2": 0.007995721539321316,
+          "cosine": 0.9999688687557617
+        },
+        "dV": {
+          "abs_max": 0.0625,
+          "relative_l2": 0.0019768499732166146,
+          "cosine": 0.9999980460303445
+        }
+      },
+      "bitwise_repeat": true
+    },
+    {
+      "case": "zero",
+      "storage_dtype": "torch.bfloat16",
+      "shape_q": [
+        1,
+        97,
+        2,
+        64
+      ],
+      "shape_k": [
+        1,
+        121,
+        2,
+        64
+      ],
+      "quantization_vs_dense_fp64": {
+        "out": {
+          "abs_max": 0.0021960045680526896,
+          "relative_l2": 0.008231352793066781,
+          "cosine": 0.9999668805910372
+        },
+        "dQ": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        },
+        "dK": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        },
+        "dV": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        }
+      },
+      "kernel_vs_reference": {
+        "out": {
+          "abs_max": 0.000244140625,
+          "relative_l2": 0.0003582224717897014,
+          "cosine": 0.9999999359369919
+        },
+        "dQ": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        },
+        "dK": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        },
+        "dV": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        }
+      },
+      "bitwise_repeat": true
+    },
+    {
+      "case": "normal",
+      "storage_dtype": "torch.float16",
+      "shape_q": [
+        1,
+        128,
+        2,
+        64
+      ],
+      "shape_k": [
+        1,
+        128,
+        2,
+        64
+      ],
+      "quantization_vs_dense_fp64": {
+        "out": {
+          "abs_max": 0.014257099506411741,
+          "relative_l2": 0.01907128763572106,
+          "cosine": 0.9998182408501203
+        },
+        "dQ": {
+          "abs_max": 0.021668774842006022,
+          "relative_l2": 0.03839447449118984,
+          "cosine": 0.9992634834926697
+        },
+        "dK": {
+          "abs_max": 0.02291435772022593,
+          "relative_l2": 0.037411829824690136,
+          "cosine": 0.9993012531356611
+        },
+        "dV": {
+          "abs_max": 0.023256466849563895,
+          "relative_l2": 0.033900619404933795,
+          "cosine": 0.9994260081893448
+        }
+      },
+      "kernel_vs_reference": {
+        "out": {
+          "abs_max": 0.000244140625,
+          "relative_l2": 1.3288163800682886e-05,
+          "cosine": 0.9999999999117429
+        },
+        "dQ": {
+          "abs_max": 0.000244140625,
+          "relative_l2": 2.9059938269155842e-05,
+          "cosine": 0.9999999995782672
+        },
+        "dK": {
+          "abs_max": 0.000244140625,
+          "relative_l2": 3.0336182427254396e-05,
+          "cosine": 0.9999999995404741
+        },
+        "dV": {
+          "abs_max": 0.000244140625,
+          "relative_l2": 1.8750083003941453e-05,
+          "cosine": 0.9999999998243677
+        }
+      },
+      "bitwise_repeat": true
+    },
+    {
+      "case": "tails",
+      "storage_dtype": "torch.float16",
+      "shape_q": [
+        1,
+        97,
+        2,
+        64
+      ],
+      "shape_k": [
+        1,
+        121,
+        2,
+        64
+      ],
+      "quantization_vs_dense_fp64": {
+        "out": {
+          "abs_max": 0.017040016484205386,
+          "relative_l2": 0.018016674551851276,
+          "cosine": 0.9998378507833185
+        },
+        "dQ": {
+          "abs_max": 0.027754206574737844,
+          "relative_l2": 0.03801434473109099,
+          "cosine": 0.9992773983830157
+        },
+        "dK": {
+          "abs_max": 0.028745452975643015,
+          "relative_l2": 0.03815893113182412,
+          "cosine": 0.9992722185356684
+        },
+        "dV": {
+          "abs_max": 0.02004102016580528,
+          "relative_l2": 0.03302071287022675,
+          "cosine": 0.9994553123698734
+        }
+      },
+      "kernel_vs_reference": {
+        "out": {
+          "abs_max": 0.000244140625,
+          "relative_l2": 1.4629893756929834e-05,
+          "cosine": 0.9999999998930174
+        },
+        "dQ": {
+          "abs_max": 6.103515625e-05,
+          "relative_l2": 4.180188448400647e-06,
+          "cosine": 0.9999999999912634
+        },
+        "dK": {
+          "abs_max": 0.000244140625,
+          "relative_l2": 1.643034615892459e-05,
+          "cosine": 0.9999999998650654
+        },
+        "dV": {
+          "abs_max": 6.103515625e-05,
+          "relative_l2": 4.068713027281376e-06,
+          "cosine": 0.9999999999917227
+        }
+      },
+      "bitwise_repeat": true
+    },
+    {
+      "case": "peaked",
+      "storage_dtype": "torch.float16",
+      "shape_q": [
+        1,
+        128,
+        2,
+        64
+      ],
+      "shape_k": [
+        1,
+        128,
+        2,
+        64
+      ],
+      "quantization_vs_dense_fp64": {
+        "out": {
+          "abs_max": 0.5416035119212054,
+          "relative_l2": 0.04919096244498615,
+          "cosine": 0.9987896954607791
+        },
+        "dQ": {
+          "abs_max": 1.6363316378327593,
+          "relative_l2": 0.14152939521646932,
+          "cosine": 0.9907158349868711
+        },
+        "dK": {
+          "abs_max": 1.456518582636205,
+          "relative_l2": 0.14847907740438046,
+          "cosine": 0.9898105609480983
+        },
+        "dV": {
+          "abs_max": 0.3564601827272753,
+          "relative_l2": 0.048573386753873286,
+          "cosine": 0.9988196761923218
+        }
+      },
+      "kernel_vs_reference": {
+        "out": {
+          "abs_max": 0.000244140625,
+          "relative_l2": 2.6342428007770388e-06,
+          "cosine": 0.9999999999965303
+        },
+        "dQ": {
+          "abs_max": 0.001953125,
+          "relative_l2": 3.547314685510389e-05,
+          "cosine": 0.9999999993722007
+        },
+        "dK": {
+          "abs_max": 0.00390625,
+          "relative_l2": 5.465552808046204e-05,
+          "cosine": 0.9999999985117833
+        },
+        "dV": {
+          "abs_max": 0.001953125,
+          "relative_l2": 3.071553690380837e-05,
+          "cosine": 0.9999999995284663
+        }
+      },
+      "bitwise_repeat": true
+    },
+    {
+      "case": "zero",
+      "storage_dtype": "torch.float16",
+      "shape_q": [
+        1,
+        97,
+        2,
+        64
+      ],
+      "shape_k": [
+        1,
+        121,
+        2,
+        64
+      ],
+      "quantization_vs_dense_fp64": {
+        "out": {
+          "abs_max": 0.0019337677758587274,
+          "relative_l2": 0.00810922166186815,
+          "cosine": 0.9999671516340387
+        },
+        "dQ": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        },
+        "dK": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        },
+        "dV": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        }
+      },
+      "kernel_vs_reference": {
+        "out": {
+          "abs_max": 6.103515625e-05,
+          "relative_l2": 5.3343701373511726e-05,
+          "cosine": 0.9999999985918556
+        },
+        "dQ": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        },
+        "dK": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        },
+        "dV": {
+          "abs_max": 0.0,
+          "relative_l2": 0.0,
+          "cosine": 0.0
+        }
+      },
+      "bitwise_repeat": true
+    }
+  ]
+}

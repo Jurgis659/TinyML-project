@@ -1,0 +1,38 @@
+{
+  "model": "Qwen/Qwen-Image",
+  "revision": "75e0b4be04f60ec59a75f475837eced720f823b6",
+  "seed": 22026,
+  "target_sha256": "fba97e0229f7d698f47b32974e579205b801c78c90879184eb25d9636d9953ea",
+  "prompt": "An official color portrait of Grace Hopper in a dark U.S. Navy uniform, facing the camera in front of the American flag.",
+  "trainable_parameters": 23592960,
+  "lora_rank": 16,
+  "learning_rate": 0.0001,
+  "sparse_density": 0.25,
+  "init_sha256": "de69c7f2bca96ce907fc7dc78c13eadd4d02ac583b8f5e1c1b968f58386abb63",
+  "clean_sha256": "d9cb3b2d4dbe0bd1ad8a9f132f360e9eeec24b85cfedabe3467d1d38137d7a84",
+  "conditioning_sha256": "d1b2976d4d28ae320d0049dd3c2b2d48861ac1596a9d484f32c0ba19e20dea35",
+  "text_tokens": 32,
+  "image_tokens": 1024,
+  "target_size": [
+    512,
+    512
+  ],
+  "requested_steps": 1000,
+  "checkpoint_steps": [
+    0,
+    1,
+    100,
+    250,
+    500,
+    750,
+    1000
+  ],
+  "sample_steps": 25,
+  "fixed_sampling_seed": 22028,
+  "optimizer": "AdamW weight_decay=0",
+  "gradient_clip_norm": 1.0,
+  "noise_schedule": "CPU generator seed = seed + 10000 + optimizer step; sigma uniform between 0.02 and 0.98",
+  "torch": "2.14.0+cu130",
+  "hardware": "NVIDIA B200",
+  "verified_full_noise_schedule_sha256": "efc226a0242b7f4adb960d91d5ffe006e6a4eabaab8809508d8bc32502d10b75"
+}

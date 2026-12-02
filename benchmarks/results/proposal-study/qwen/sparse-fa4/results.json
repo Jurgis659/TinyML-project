@@ -1,0 +1,98 @@
+{
+  "config": {
+    "model": "Qwen/Qwen-Image",
+    "revision": "75e0b4be04f60ec59a75f475837eced720f823b6",
+    "method": "sparse-fa4",
+    "seed": 22026,
+    "target_sha256": "fba97e0229f7d698f47b32974e579205b801c78c90879184eb25d9636d9953ea",
+    "prompt": "An official color portrait of Grace Hopper in a dark U.S. Navy uniform, facing the camera in front of the American flag.",
+    "trainable_parameters": 23592960,
+    "training": "image-stream q/k/v/out LoRA, FP32 weights and loss, BF16 frozen model",
+    "lora_rank": 16,
+    "learning_rate": 0.0001,
+    "sparse_density": 0.25,
+    "init_sha256": "de69c7f2bca96ce907fc7dc78c13eadd4d02ac583b8f5e1c1b968f58386abb63",
+    "base_parameters": 20430401088,
+    "clean_sha256": "d9cb3b2d4dbe0bd1ad8a9f132f360e9eeec24b85cfedabe3467d1d38137d7a84",
+    "conditioning_sha256": "d1b2976d4d28ae320d0049dd3c2b2d48861ac1596a9d484f32c0ba19e20dea35",
+    "text_tokens": 32,
+    "image_tokens": 1024,
+    "target_size": [
+      512,
+      512
+    ],
+    "requested_steps": 1000,
+    "checkpoint_steps": [
+      0,
+      1,
+      100,
+      250,
+      500,
+      750,
+      1000
+    ],
+    "sample_steps": 25,
+    "fixed_sampling_seed": 22028,
+    "optimizer": "AdamW weight_decay=0",
+    "gradient_clip_norm": 1.0,
+    "noise_schedule": "CPU generator seed = seed + 10000 + optimizer step; sigma uniform between 0.02 and 0.98",
+    "torch": "2.14.0+cu130",
+    "hardware": "NVIDIA B200"
+  },
+  "completed_steps": 1000,
+  "samples": [
+    {
+      "step": 0,
+      "mse": 0.14732903728511995,
+      "psnr_db": 8.31711649016962,
+      "mae": 0.30126923704458997,
+      "sample_sha256": "d48e6592936041c45aa0b08fe1bcfcb47315b86ca707a02ad35d631290c9208a"
+    },
+    {
+      "step": 1,
+      "mse": 0.14806673565446207,
+      "psnr_db": 8.295424981590857,
+      "mae": 0.30198900310042637,
+      "sample_sha256": "faa7034707218b1f06368cd0b24697b4379b5792e5d3b079f763d94448f0987b"
+    },
+    {
+      "step": 100,
+      "mse": 0.1377253604054405,
+      "psnr_db": 8.609860824733248,
+      "mae": 0.2868582033643536,
+      "sample_sha256": "81d5cc03b5baf2512b131eb560cf75f3f18ace416d322568d8d027b9dcb3f723"
+    },
+    {
+      "step": 250,
+      "mse": 0.10996126721734255,
+      "psnr_db": 9.587602638965203,
+      "mae": 0.22523714452008017,
+      "sample_sha256": "658ddeeceec68f8c3ca65799f56d1e0ce801fda1bef2db3b2e5caa3a0149c9b1"
+    },
+    {
+      "step": 500,
+      "mse": 0.06851947311681005,
+      "psnr_db": 11.641859852182284,
+      "mae": 0.1590626136929381,
+      "sample_sha256": "ba07d6fd64f995f392b7b393eb4a756935b6f64565a3fbbc9b5263c0388b3830"
+    },
+    {
+      "step": 750,
+      "mse": 0.05120898991689519,
+      "psnr_db": 12.90653790419168,
+      "mae": 0.1271627039691202,
+      "sample_sha256": "0548fc0b4c20ac3d38e894c3c027b9e4475dffb6466d55fa103a650f35d169b4"
+    },
+    {
+      "step": 1000,
+      "mse": 0.026250562246191367,
+      "psnr_db": 15.80861390246467,
+      "mae": 0.08308809567121118,
+      "sample_sha256": "7a465061288e5c4ac67ed69be20f737f892811d243862ce62e23435a7a0596e8"
+    }
+  ],
+  "training_seconds": 446.17500118799995,
+  "final_loss": 0.048902884125709534,
+  "average_last_20_loss": 0.13974340297281743,
+  "peak_cuda_bytes": 42681468416
+}

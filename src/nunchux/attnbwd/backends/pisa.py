@@ -87,7 +87,7 @@ def _allocator_missing() -> bool:
         from triton.runtime import _allocation  # noqa: PLC0415
 
         return isinstance(_allocation._allocator.get(), _allocation.NullAllocator)
-    except AttributeError, ImportError:
+    except (AttributeError, ImportError):
         return True
 
 
