@@ -156,6 +156,9 @@ ignore = ["ANN401"]
 "src/nunchux/attnbwd/mxfp8_reference.py" = ["N803", "N806", "E741"]
 "src/nunchux/attnbwd/backends/pisa.py" = ["N806"]
 "src/nunchux/attnbwd/backends/pisa_cuda.py" = ["N806"]
+"src/nunchux/attnbwd/backends/vc_cuda.py" = ["N806"]
+"src/nunchux/attnbwd/backends/_vc_reference.py" = ["N806"]
+"src/nunchux/attnbwd/vc.py" = ["N806"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 15

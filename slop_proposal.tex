@@ -1,0 +1,137 @@
+\documentclass[11pt]{article}
+
+\usepackage[letterpaper, margin=1in]{geometry}
+\usepackage[hidelinks]{hyperref}
+
+\title{Training with VC-Attention: A Backward-Pass Prototype\\[4pt]
+  \large 6.5940 Fall 2026 --- Group 28 Project Proposal}
+\author{Sarunyu Thongjarast \and Xin Qi Liu \and Vasawat Rawangwong \and Jurgis Kemeklis}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\section{What We Want to Explore}
+We want to explore whether VC-Attention can be used for training while keeping
+learning behavior similar to standard attention. The public paper introduces
+value smoothing and direct 8-bit floating-point (FP8) probability encoding to
+accelerate attention in video diffusion models, and reports that the method
+works alongside sparse attention~\cite{li2026vcattention}. Its results concern
+inference. Our project would build a backward pass for it and measure the
+tradeoff between speed, numerical error and training quality. Our hope is
+that a faster backward kernel leads to faster training and convergence in
+wall-clock time, and so lowers the overall cost of training or fine-tuning
+frontier models. The final test
+is whether Qwen-Image trained through our kernel overfits a single
+prompt as cleanly as it does with three existing attention implementations.
+
+\section{Our Approach}
+We will start with a high-precision reference implementation of non-causal
+attention and its gradients, based on the public paper, then develop a GPU
+backward-pass prototype and check it against that reference. We will
+explicitly specify how gradients pass through quantization and discrete token
+grouping. Our initial approach will treat group assignments, and in the sparse
+setting the set of kept blocks, as fixed during each backward pass. It will
+test a straight-through approximation for quantization while retaining higher
+precision where needed for stability. This is a design to evaluate, rather
+than an assumption that the approximate gradients will work well.
+
+We will first test the components separately, then combine them if the
+numerical checks are satisfactory. The implementation will use public sources
+and code developed for this project. We will focus on one NVIDIA GPU, one head
+dimension and non-causal attention. Hardware-specific kernel optimization will
+follow the reference checks.
+
+We will compare against three baselines. FlashAttention-2
+(FA2)~\cite{dao2023fa2} is the dense 16-bit (BF16) baseline. Block-sparse
+attention on FlashAttention-4 (FA4)~\cite{zadouri2026fa4}, which we call
+Sparse (FA4), computes only the kept blocks and drops the rest. Piecewise
+Sparse Attention (PiSA)~\cite{li2026pisa} computes the kept blocks exactly and
+approximates the rest; we run its exact part on FA4 and call it PiSA (FA4).
+PiSA was published as an inference method, so for training we differentiate
+its forward computation with the kept set held fixed.
+
+\section{How We Will Evaluate It}
+
+\paragraph{Numerical behavior.} Compare attention outputs and gradients with
+respect to queries, keys and values against the high-precision reference on
+identical inputs, including sharply peaked attention and activations captured
+from a real model. Report relative root-mean-square error (rRMSE) and gradient
+cosine similarity. Because every kernel here computes in BF16, we judge each
+error against the error of a plain BF16 implementation of the same math, not
+against zero. Check the implementation against our stated surrogate-gradient
+rule, separately from its agreement with standard attention, and check that
+repeated runs give identical results.
+
+\paragraph{Performance.} Sweep a small set of sequence lengths and, for the
+sparse kernels, fractions of kept blocks on the same GPU. Measure forward
+time, backward time, combined attention time and peak memory, including
+grouping and preprocessing costs. Use warm-up runs, synchronized timing and
+repeated measurements. A faster attention kernel will not be presented as an
+equivalent speedup of the whole training run.
+
+\paragraph{Training sanity check.} Before the final test, fit a small model in
+which attention is the only path from input to output to simple one-dimensional
+functions, drawing new sample points at every step. Compare the loss curve and
+the held-out fit of each kernel with a full-precision run from the same
+initial parameters.
+
+\paragraph{Final test: single-prompt overfit.} Fine-tune
+Qwen-Image~\cite{wu2025qwenimage}, a pretrained text-to-image diffusion
+transformer, on one prompt and its target image until the model memorizes it. Run this four times, changing only the attention
+implementation: our kernel, FA2, Sparse (FA4) and PiSA (FA4). The four runs
+share initial weights, optimizer settings, step count and the same sequence of
+noise samples and timesteps, and the sparse configurations keep the same
+fraction of blocks. Report training loss against both steps and elapsed time,
+and compare images generated from the prompt at fixed checkpoints, with a
+fixed sampling seed, to the target. We will say a kernel overfits cleanly if
+its loss falls to the FA2 level without spikes or non-finite values and its
+final sample reproduces the target without visible artifacts. FA2 gives the
+reference curve. Sparse (FA4) and PiSA (FA4) show how much of any gap comes
+from sparsity and approximation, as opposed to our backward pass.
+
+\section{Scope and Expected Outcome}
+Our minimum goal is a working prototype, reproducible numerical and timing
+tests, and the four-way single-prompt comparison. We will divide the work
+across the reference implementation, GPU kernels, training experiments and
+analysis. By the December 3 poster session, we aim to show where the approach
+helps and where it breaks down. We are not assuming a particular speedup or
+lossless training. A clear limitation or a useful speed-quality tradeoff would
+also be an informative result.
+
+\paragraph{Acknowledgment.} ChatGPT helped with drafting.
+
+\begin{thebibliography}{5}
+\bibitem{li2026vcattention}
+X.~Li et al.
+\newblock VC-Attention: Value smoothing and softmax casting for low-bit attention.
+\newblock 2026.
+\newblock \href{https://arxiv.org/abs/2609.15810}{arXiv:2609.15810}.
+
+\bibitem{dao2023fa2}
+T.~Dao.
+\newblock FlashAttention-2: Faster attention with better parallelism and work partitioning.
+\newblock 2023.
+\newblock \href{https://arxiv.org/abs/2307.08691}{arXiv:2307.08691}.
+
+\bibitem{zadouri2026fa4}
+T.~Zadouri et al.
+\newblock FlashAttention-4: Algorithm and kernel pipelining co-design for asymmetric hardware scaling.
+\newblock 2026.
+\newblock \href{https://arxiv.org/abs/2603.05451}{arXiv:2603.05451}.
+
+\bibitem{li2026pisa}
+H.~Li et al.
+\newblock PISA: Piecewise sparse attention is wiser for efficient diffusion transformers.
+\newblock 2026.
+\newblock \href{https://arxiv.org/abs/2602.01077}{arXiv:2602.01077}.
+
+\bibitem{wu2025qwenimage}
+C.~Wu et al.
+\newblock Qwen-Image technical report.
+\newblock 2025.
+\newblock \href{https://arxiv.org/abs/2508.02324}{arXiv:2508.02324}.
+\end{thebibliography}
+
+\end{document}
