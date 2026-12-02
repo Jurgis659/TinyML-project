@@ -11,8 +11,8 @@ Notes for the team. Every number is from one NVIDIA B200 on 2 December 2026, bra
    8-bit attention end to end.
 2. **The kernels are faster than FA4. This is the result to lead with.** Kernel against
    kernel, the VC forward is 1.2 to 2.3x faster than FA4 with the kernel in this repository
-   and 1.35 to 1.81x with the internal one, and the VC backward kernel is 1.15 to 1.20x
-   faster than FA4's (Xin's measurement on a B300).
+   and 1.35 to 1.81x with the internal one, and the VC backward kernel is 1.27 to 1.45x
+   faster than FA4's backward on our B200 (1.15 to 1.20x in Xin's measurement on a B300).
 3. **Training with it works.** Qwen-Image LoRA fine-tunes reach the same loss and image
    quality as FA2 and FA4. We did not optimize the full training step: the code around the
    kernels (quantization, grouping, PyTorch glue) makes a whole step 4% slower than FA2 and
@@ -31,6 +31,18 @@ Forward kernel in this repository, one B200:
 | 1, 8,192, 8 | 0.243 ms | 0.199 ms | 1.22x |
 | 1, 4,224, 24 | 0.200 ms | 0.169 ms | 1.18x |
 | 2, 4,224, 24 | 0.397 ms | 0.310 ms | 1.28x |
+
+Backward kernel in this repository, one B200, mean wall-clock of the kernel launched directly
+against FA4's backward call ([`vc-cuda-latency`](../benchmarks/results/proposal-study/vc-cuda-latency/README.md);
+smaller shapes are left out because call overhead dominates them):
+
+| Batch, tokens, heads | FA4 backward | VC backward kernel | Speedup |
+| --- | ---: | ---: | ---: |
+| 1, 8,192, 2 | 0.207 ms | 0.143 ms | 1.45x |
+| 1, 4,096, 8 | 0.218 ms | 0.150 ms | 1.45x |
+| 1, 8,192, 8 | 0.631 ms | 0.497 ms | 1.27x |
+| 1, 4,224, 24 | 0.543 ms | 0.419 ms | 1.30x |
+| 2, 4,224, 24 | 1.036 ms | 0.758 ms | 1.37x |
 
 Internal forward kernel and the backward kernel, one B300, batch 1, 24 heads (Xin's
 measurements, [`vc-internal-forward`](../benchmarks/results/proposal-study/vc-internal-forward/README.md);
