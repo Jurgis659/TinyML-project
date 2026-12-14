@@ -31,6 +31,10 @@ def apply_method(method, query, key, value, density, grouping=None):
 
         # The fp64 forward model overflows on Qwen's largest scores; the FP8 kernel rescales.
         return vc_attention(q, k, v, grouping=grouping, fwd="cuda")
+    if method == "fa4":
+        from flash_attn.cute import flash_attn_func
+
+        return flash_attn_func(q, k, v, causal=False)[0]
     from proposal_baselines import baseline_attention
 
     return baseline_attention(method, q, k, v, density=density)
