@@ -245,7 +245,7 @@ def qwen_scaling(work: Path) -> None:
     emit(
         work,
         "qwen-scaling",
-        r"\secname{Pretrained Qwen-Image throughput at fixed work}"
+        r"\secname{Prototype study: Qwen-Image throughput at fixed work}\label{app:scaling}"
         + "\n"
         + f"The separate throughput study shards the frozen pretrained transformer parameters by block and replicates the FP32 LoRA weights, with one adapter-gradient reduction per optimizer update. Every global update processes the same eight seeded noise/timestep examples of the target image. We time {cfg['timed_steps']} complete optimizer updates after {cfg['warmup_optimizer_steps']} warmup updates and use the maximum rank wall time. Checkpoint sampling is excluded. "
         + status
@@ -428,11 +428,11 @@ def numerical_table(records: list[dict[str, Any]]) -> list[str]:
     vc_components = [v for r in rows for v in r["comparisons"].values()]
     max_vc = 100 * max(v["kernel_vs_surrogate_fp64"]["rrmse"] for v in vc_components)
     text = [
-        r"\subname{VC kernel agreement}",
+        r"\paragraph{VC kernel agreement.}",
         f"We next tested random and peaked 512- and 1,024-token inputs along with one 512-token Qwen activation sample. Each of those {len(rows)} VC configurations contributed four tensors. Across these {len(vc_components)} comparisons, the largest discrepancy against our FP64 rule was {max_vc:.3f}\\%. These measurements are independent of the three-shape VC preflight above.",
         table(["Case", "Tokens", "Output", "$dQ$", "$dK$", "$dV$"], data),
         r"\figcap{Relative RMS error in percent versus the FP64 implementation of the same surrogate.}",
-        r"\subname{Rounding and approximation across methods}",
+        r"\paragraph{Rounding and approximation across methods.}",
         table(
             [
                 "Method",
@@ -471,7 +471,7 @@ def numerical_table(records: list[dict[str, Any]]) -> list[str]:
             )
         text.extend(
             [
-                r"\subname{An activation sample from Qwen-Image}",
+                r"\paragraph{An activation sample from Qwen-Image.}",
                 f"We sampled {captured[0]['shape_bshd'][1]} of {meta['unmasked_tokens']:,} valid joint tokens from block {meta['layer']} before the first parameter update in the Sparse (FA4) arm. The attention vectors are real post-normalization, post-rotary activations. Subsampling keys changes the softmax denominator. Two heads of width 128 and a shared synthetic upstream gradient therefore probe a shorter attention problem drawn from this layer.",
                 table(
                     [
@@ -540,7 +540,7 @@ def timing_plot(work: Path, records: list[dict[str, Any]]) -> list[str]:
     heads = base_rows[0]["shape_bshd"][2]
     samples = sum(len(s["wall_us"]) for r in all_rows for s in r["timing"].values())
     return [
-        r"\newpage\secname{Kernel time and memory}",
+        r"\subname{Kernel time and memory}",
         f"The B200 sweep covered {len(all_rows)} method, sequence-length and density combinations, with {samples:,} synchronized samples over three timing phases. Each phase used {base_rows[0]['warmup']} warmups and {base_rows[0]['repetitions']} measured calls. Inputs had batch size one, {heads} heads and width 128. Dense methods used all keys.",
         r"\includegraphics[width=\linewidth]{timing.pdf}",
         r"\figcap{B200 latency on a log scale. Sparse arms use a 25\% keep fraction where measured. Combined calls include grouping and preprocessing.}",
@@ -609,7 +609,7 @@ def toy_table(work: Path, records: list[dict[str, Any]]) -> list[str]:
         max_diff = max(abs(fits["vc", t] - fits["fp32", t]) for t in tasks)
         trial_summary = f"Across these four fresh-point tests, VC reached a minimum held-out $R^2$ of {min_r2:.5f}. Its largest absolute $R^2$ gap from the FP32 control was {max_diff:.5f}. These small scalar learning problems check gradient usability before extending the comparison to a pretrained diffusion model."
     return [
-        r"\newpage\secname{Four regression problems}",
+        r"\subname{Toy regression}",
         r"The targets were $2x-1$, $x^2+x$, $\sin(3x)+0.5x$, and $\sin(2x)+\cos(3x)$ on $[-2,2]$. Each of 250 steps used 512 freshly drawn points. Warmup used three backward passes without updates.",
         table(["Method", "Line", "Quadratic", "Curve", "Trig", "ms/step"], summary),
         r"\figcap{Held-out $R^2$ by task. The final column averages full-step latency across the measured tasks. Curves below use a ten-step rolling mean of training loss.}",
@@ -702,7 +702,7 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
         for r in rows
     ]
     return [
-        r"\secname{What happened over 1,000 updates}",
+        r"\subname{Results over 1,000 updates}",
         f"We trained {cfg['trainable_parameters']:,} low-rank adapter parameters per arm for {cfg['requested_steps']:,} optimizer steps in the pretrained transformer. Its {cfg['text_tokens']} text tokens and {cfg['image_tokens']:,} image tokens form one joint sequence. The requested 25\\% sparse fraction retains two of nine key chunks. The four recorded trajectories share the same initial adapter hash, conditioning, target latents and sequence of noise/timesteps. We used rank {cfg['lora_rank']} adapters, AdamW at learning rate {cfg['learning_rate']:.4f} with zero weight decay and gradient clipping at {cfg['gradient_clip_norm']:.1f}. The sampled noise fraction was uniform on [0.02, 0.98]. Training used seed {cfg['seed']} and {cfg['sample_steps']}-step decoding used seed {cfg['fixed_sampling_seed']}.",
         table(
             [
@@ -716,11 +716,11 @@ def qwen_panels(work: Path, folder: Path) -> list[str]:
             vals,
         ),
         r"\figcap{Median ratio is $\mathrm{median}_{t=1}^{1000}(L_{m,t}/L_{\mathrm{FA2},t})$. The last column counts ratios above three. Both use identical noise and timesteps. The VC row gives 1.033. We recomputed it from the \href{https://github.com/Jurgis659/TinyML-project/blob/f71a3d9/benchmarks/results/proposal-study/qwen/summary/loss-per-step.csv}{per-step CSV} and checked it against the VC-Attention row, \texttt{median\_step\_loss\_ratio\_to\_matched\_fa2}, in the \href{https://github.com/Jurgis659/TinyML-project/blob/f71a3d9/benchmarks/results/proposal-study/qwen/summary/summary.csv}{summary CSV}.}",
-        r"\subname{Looking at the same difficult timestep}",
+        r"\subname{A high-loss timestep}",
         f"At step 759 the noise fraction was {float(by_step['fa2', 759]['sigma']):.3f}. FA2's loss jumped to {float(by_step['fa2', 759]['loss']):.3f} and VC's to {float(by_step['vc', 759]['loss']):.3f}. Both points look alarming in isolation. FA2 was more than 20 times its own preceding 20-step median, while VC was about 18 times its median. Yet VC and FA2 differed by less than one percent on the identical draw. This is why we retained the noise hash for each step and compared paired losses as well as the images.",
         r"\includegraphics[width=\linewidth]{loss-curves.png}",
         r"\figcap{Identical scheduled noise across arms. Faint traces show individual steps and solid curves show the rolling mean.}",
-        r"\subname{Where the excursions occurred}",
+        r"\subname{Loss excursions by noise level}",
         r"Was step 759 unusual because of VC or because of the denoising task at that step? Training feeds the model $(1-\sigma)z_0+\sigma\epsilon$ and asks it to predict $\epsilon-z_0$. We split the recorded $\sigma$ draws into four equal-width ranges across the sampling interval $[0.02,0.98]$. This was a post hoc description of the existing run. The first three ranges exclude the right endpoint. Every method contributes the same steps to a given row.",
         table(
             [r"$\sigma$", "Steps", "FA2 loss", "PiSA loss", "VC/FA2", "Sparse/FA2", "PiSA/FA2"],
@@ -755,8 +755,12 @@ def main() -> None:
         help="Build the final copy after review of all four matched Qwen runs",
     )
     args = p.parse_args()
-    records = load_sweeps(args.data or [ROOT / "benchmarks/results/proposal-study"])
-    default_qwen = ROOT / "benchmarks/results/proposal-study/qwen/summary"
+    study = ROOT / "benchmarks/results/proposal-study"
+    # The appendix tables are the Triton prototype's study; vc-cuda-* reran some of its cases.
+    records = load_sweeps(
+        args.data or [study / d for d in ("captured", "synthetic", "timing", "toy", "vc-ablation")]
+    )
+    default_qwen = study / "qwen/summary"
     if args.qwen_summary is None and (default_qwen / "summary.csv").is_file():
         args.qwen_summary = default_qwen
     if args.final and (
@@ -773,49 +777,16 @@ def main() -> None:
         shutil.copyfile(HERE / "neurips_2026.sty", work / "neurips_2026.sty")
         shutil.copyfile(HERE / "contributions.tex", work / "contributions.tex")
         shutil.copyfile(ROOT / "benchmarks/qwen_study_inputs/target.png", work / "qwen-target.png")
+        for figure in ("vc-backward-diagram.png", "overfit-progress-b200.png"):
+            shutil.copyfile(ROOT / "docs/poster" / figure, work / figure)
         pilot(work)
         qwen_scaling(work)
         kernel_checks(work)
         stage = "PROJECT REPORT" if args.final else "WORKING VERSION"
         emit(work, "stage", r"\newcommand{\reportstage}{" + stage + "}")
-        report_abstract = "The proposal's final task is four-way Qwen-Image memorization."
-        interpretation = "The high-precision implementation and directional tests establish the local surrogate's behavior on the tested inputs. The coordinate pilot establishes that PiSA and FA4 can train a small regressor."
-        timings = {
-            r["method"]: r
-            for r in records
-            if r["mode"] == "timing"
-            and r["shape_bshd"][1] == 8192
-            and r["method"] in ("fa2", "vc")
-        }
-        cap = [
-            r
-            for r in records
-            if r["mode"] == "numerics" and r["method"] == "vc" and "metadata" in r["input_source"]
-        ]
-        if cap and len(timings) == 2:
-            c = cap[0]["comparisons"]
-            error = 100 * c["out"]["kernel_vs_dense_fp64"]["rrmse"]
-            rule = 100 * max(z["kernel_vs_surrogate_fp64"]["rrmse"] for z in c.values())
-            vc = timings["vc"]["timing"]["backward"]["median_us"] / 1000
-            fa = timings["fa2"]["timing"]["backward"]["median_us"] / 1000
-            report_abstract = f"On activations taken from a real Qwen layer, the GPU output and gradients deviated from our FP64 rule by at most {rule:.2f}\\%. The VC output differed from ordinary dense attention by {error:.2f}\\%. At 8,192 tokens and two heads of width 128, VC took {vc:.2f} ms for backward on a B200. FA2 took {fa:.2f} ms."
-            interpretation = f"For this version we would use dense FA2 if the goal were to finish the portrait fit quickly. At 8,192 tokens on two heads, our backward alone took {vc / fa:.2f} times the FA2 time. Dense Q/K, value grouping, exact mass restoration and decoded BF16 tensor-core products all remain in our prototype. A profiler or a timing ablation would be needed to assign that whole gap to any one of them. The gradient checks tell us precisely which rule the CUDA code implemented. They say less about what that rule costs or what a diffusion model learns under it."
-
-        if args.qwen_summary:
-            with (args.qwen_summary / "summary.csv").open() as stream:
-                qwen = {r["method"]: r for r in csv.DictReader(stream)}
-            assert set(qwen) == {"Dense FA2", "Sparse (FA4)", "PiSA (FA4)", "VC-Attention"}
-            v, f = qwen["VC-Attention"], qwen["Dense FA2"]
-            report_abstract = (
-                f"After 1,000 matched fine-tuning steps, VC recovered the target at {float(v['final_image_psnr_db']):.2f} dB PSNR. Dense FA2 reached {float(f['final_image_psnr_db']):.2f} dB and finished sooner. "
-                + report_abstract
-            )
-            interpretation += f" For Qwen, compare the final 20 losses first: VC averaged {float(v['final_20_relative_to_fa2']):.3f} times the dense value. Across the whole run its median per-step ratio was {float(v['median_step_loss_ratio_to_matched_fa2']):.3f} on exactly matched draws. All four jobs completed with finite losses and gradients. The synchronized VC training time was {float(v['training_seconds']) / float(f['training_seconds']):.2f} times FA2's on separate B200 hosts. We can learn this one portrait with the proposed backward. We have yet to establish the same result on another prompt, a different seed, or a faster native FP8 implementation."
-
-        emit(work, "abstractresults", report_abstract)
         parts = numerical_table(records)
         if parts:
-            parts = [r"\newpage\secname{Numerical results}", *parts]
+            parts = [r"\subname{Numerical results}", *parts]
         parts += timing_plot(work, records) + toy_table(work, records)
         qwen_text = []
         if args.qwen_summary:
@@ -824,10 +795,7 @@ def main() -> None:
             if visual.is_file():
                 qwen_text.append(visual.read_text())
         emit(work, "qwenresults", "\n".join(qwen_text))
-        emit(work, "studyresults", "\n".join(parts).replace(r"\newpage", ""))
-        if not args.qwen_summary:
-            interpretation += " A conclusion about the final memorization task awaits the four matched Qwen-Image loss records and decoded outputs."
-        emit(work, "conclusion", interpretation)
+        emit(work, "studyresults", "\n".join(parts))
         environment = os.environ.copy()
         if (HERE / ".texlocal").is_dir():
             environment["TEXINPUTS"] = (
@@ -836,24 +804,25 @@ def main() -> None:
         pdflatex = shutil.which("pdflatex")
         if pdflatex is None:
             raise RuntimeError("Install TeX Live pdflatex to build the report")
-        built = subprocess.run(  # noqa: S603 -- fixed local TeX command, shell escape disabled
-            [
-                pdflatex,
-                "-no-shell-escape",
-                "-halt-on-error",
-                "-interaction=nonstopmode",
-                "report.tex",
-            ],
-            cwd=work,
-            env=environment,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=120,
-        )
-        if built.returncode:
-            raise RuntimeError(built.stdout[-1700:])
-        assert "Output written on report.pdf" in built.stdout
+        for _ in range(2):  # the second pass resolves the appendix references
+            built = subprocess.run(  # noqa: S603 -- fixed local TeX command, shell escape disabled
+                [
+                    pdflatex,
+                    "-no-shell-escape",
+                    "-halt-on-error",
+                    "-interaction=nonstopmode",
+                    "report.tex",
+                ],
+                cwd=work,
+                env=environment,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=120,
+            )
+            if built.returncode:
+                raise RuntimeError(built.stdout[-1700:])
+            assert "Output written on report.pdf" in built.stdout
         dest.write_bytes((work / "report.pdf").read_bytes())
 
 
