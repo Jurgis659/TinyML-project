@@ -17,13 +17,13 @@
 \newcommand{\source}[3]{\par\noindent\makebox[1.5em][l]{[#1]}#2. \href{#3}{Source}.\par}
 \newsavebox{\reporttable}
 \input{stage}
-\title{Training with VC-Attention: A Backward-Pass Prototype}
+\title{Training with VC-Attention: A Backward Pass}
 \author{Sarunyu Thongjarast \qquad Xin Qi Liu \\ \textbf{Vasawat Rawangwong \qquad Jurgis Kemeklis} \\
 Massachusetts Institute of Technology, 6.5940, Fall 2026\\ Group 22 \quad \reportstage}
 \begin{document}
 \maketitle
 \begin{abstract}
-VC-Attention [1] saves inference compute by encoding softmax weights directly as FP8 bytes, and it sorts the values before quantizing them to reduce the quantization error. However, it has no backward pass, so a model cannot train with it. We implement one as a CUDA kernel for NVIDIA Blackwell GPUs. The kernel reuses the 8-bit operands, the value grouping and the log-sum-exp saved by the forward pass, and it approximates the derivatives of the FP8 casts with straight-through estimates. On one B200, the backward kernel alone ran 1.27 to 1.45 times faster than that of FlashAttention-4 [3]. In exchange, its gradients differed from those of exact attention by 7\% in relative RMS error on random inputs and by 9\% on activations from a real Qwen-Image layer. We then overfit a pretrained Qwen-Image model to a single portrait. Over the last 20 of 1,000 steps the VC loss averaged 0.0927 against 0.0907 for FlashAttention-4, a difference of 2\%, so the gradient error was acceptable for this task.
+VC-Attention [1] saves inference compute by encoding softmax weights directly as FP8 bytes, and it sorts the values before quantizing them to reduce the quantization error. However, it has no backward pass, so a model cannot train with it. We implement one as a CUDA kernel for NVIDIA Blackwell GPUs. The kernel reuses the 8-bit operands, the value grouping and the log-sum-exp saved by the forward pass, and it approximates the derivatives of the FP8 casts with straight-through estimates. On one B200, the backward kernel alone ran 1.27 to 1.45 times faster than that of FlashAttention-4 [3]. In exchange, its gradients differed from those of exact attention by up to 7\% in relative RMS error on random inputs and by up to 9\% on activations from a real Qwen-Image layer. We then overfit a pretrained Qwen-Image model to a single portrait. Over the last 20 of 1,000 steps the VC loss averaged 0.0927 against 0.0907 for FlashAttention-4, a difference of 2\%, so the gradient error was acceptable for this task.
 \end{abstract}
 \secname{Introduction}
 Attention dominates the cost of large diffusion transformers, and recent GPUs reward doing it in fewer bits. The NVIDIA Blackwell tensor core multiplies 8-bit floating-point (FP8) operands directly, so an attention kernel that keeps its operands in FP8 moves less data and can run faster than a 16-bit one. VC-Attention [1] is such a kernel for inference. It writes each softmax weight directly as an FP8 byte (ExpCast), which replaces the exponential of the softmax with a rounding and leaves the weight in the tensor core's own operand format, and it sorts similar values together and removes their shared mean before quantizing them (V-Smooth), so that the 8-bit rounding of the values costs little accuracy.
@@ -34,12 +34,12 @@ This report describes a backward pass for VC-Attention that also runs in FP8. Ou
 \begin{itemize}
 \item \textbf{A backward rule.} We differentiate a straight-through surrogate of the low-bit forward. The quantized operands keep their forward values and borrow the derivatives of their smooth counterparts.
 \item \textbf{A CUDA kernel for Blackwell GPUs.} The kernel reuses the 8-bit operands, the value grouping, the block means, the output and the log-sum-exp that the forward already produced, and it computes all five of its matrix products on the FP8 tensor core.
-\item \textbf{An evaluation.} We measure kernel speed against FlashAttention-4 (FA4) [3], the current state of the art, gradient error against exact attention, and training behavior on toy regressions and on a single-image fine-tune of Qwen-Image [6].
+\item \textbf{An evaluation.} We measure kernel speed against FlashAttention-4 (FA4) [3], the current state of the art, gradient error against exact attention, and training behavior on a single-image fine-tune of Qwen-Image [6].
 \end{itemize}
-On one B200 the backward kernel alone ran 1.27 to 1.45 times faster than FA4's backward. Its gradients differed from those of exact attention by 7 to 9\% in relative RMS error. A 1,000-step Qwen-Image fine-tune nevertheless ended within 2\% of the loss of FA4, which shows that this error is acceptable for the task. The code around the kernels is not yet optimized: a whole backward call, with operand preparation and gradient mapping, was 14\% slower than FA4's at the largest shape, and the fine-tune took 18\% longer than with FA4. Further work can fuse the quantization and gradient-mapping steps into the kernels to remove this overhead.
+On one B200 the backward kernel alone ran 1.27 to 1.45 times faster than FA4's backward. Its gradients differed from those of exact attention by 4 to 9\% in relative RMS error. A 1,000-step Qwen-Image fine-tune nevertheless ended with a loss only about 2\% above that of FA4, which shows that this error is acceptable for the task. The code around the kernels is not yet optimized: a whole backward call, with operand preparation and gradient mapping, was 14\% slower than FA4's at the largest shape, and the fine-tune took 18\% longer than with FA4. Further work can fuse the quantization and gradient-mapping steps into the kernels to remove this overhead.
 
 \secname{Related work}
-\textbf{Dense attention kernels.} FlashAttention-2 (FA2) [2] computes exact attention tile by tile without storing the full score matrix. FlashAttention-4 [3] redesigns the algorithm and its kernel pipeline for Blackwell hardware. It is the current state of the art for exact attention on these GPUs and our primary baseline.
+\textbf{Dense attention kernels.} FlashAttention-2 (FA2) [2] computes exact attention tile by tile without storing the full score matrix. FlashAttention-4 [3] redesigns the algorithm and its kernel pipeline for Blackwell hardware. It is the current state of the art for exact attention on these GPUs and the baseline of this report.
 
 \textbf{Sparse attention.} Block-sparse attention computes only the key blocks that a gate selects. PiSA [4] computes the retained blocks exactly and approximates the contribution of the discarded ones. Both skip part of the computation, which is a different trade-off from the one we study, so we do not compare against them.
 
@@ -55,7 +55,7 @@ For one head, let $Q$, $K$ and $V$ hold the queries, keys and values, with width
 
 \textbf{V-Smooth.} A small $k$-means groups similar value rows, and $K$ and $V$ are permuted together into that order. In exact arithmetic a permutation of the keys does not change the output. Each block $b$ of 128 consecutive value rows then gives up its mean $\mu_b$, which is kept in BF16, and only the residual $\hat R$ is rounded to E4M3. A large offset shared by a block would otherwise use up most of the FP8 range.
 
-\textbf{ExpCast.} For a score $s$ and the ceiling $A$ of a block maximum, the forward writes the byte
+\textbf{ExpCast.} For a score $s$ in the $\log_2$ domain, let $A$ be the ceiling of the largest score in the same row and block of 32 keys. The forward writes the byte
 \[
   c=\operatorname{rne}\!\big(8\,(s-A)+112-0.35\big),
 \]
@@ -91,20 +91,18 @@ The term $-O_i$ is the row term of the softmax Jacobian. We take it from the for
 
 \textbf{Five FP8 products.} One program owns 128 keys and visits every 128-row query tile once. For each tile it issues the score product and $\hat R\hat H^\top$, forms $dS$, and issues the three gradient products for $dV$, $dK$ and $dQ$. All five run on the FP8 tensor core. The $dK$ and $dQ$ products read the same $dS$ tile in two orientations, so $dS$ is formed once. Separate warp groups issue the products, compute the bytes and $dS$, and move $dQ$ into an FP32 accumulator, and the scores of the next tile are issued while the gradient products of the current one run.
 
-\textbf{Reusing the grouping.} $k$-means costs more than the attention kernel itself. Following the schedule of the paper [1], each attention layer keeps its grouping and recomputes it every fourth call, starting from the previous centroids. A stale grouping is still a permutation, so the output is unchanged in exact arithmetic. Only how well the block means smooth the values can drift.
+\textbf{Reusing the grouping.} A full $k$-means costs three to six times as much as the attention kernel. Following the schedule of the paper [1], each attention layer keeps its grouping and recomputes it every fourth call, starting from the previous centroids. A stale grouping is still a permutation, so the output is unchanged in exact arithmetic. Only how well the block means smooth the values can drift.
 
 \textbf{Verification.} A PyTorch reference computes the same numbers as the kernel and rounds at the same points. The 63 tests of the CUDA path, which hold the kernels to that reference, passed on the B200.
 
 \secname{Experimental setup}
-\textbf{Baseline.} Our primary baseline is FlashAttention-4 [3], the current state of the art for exact attention on Blackwell GPUs. We run it dense, with no sparsity, in BF16. A low-bit kernel is worth training with only if it is faster than the best 16-bit kernel, so every speed and accuracy result below is reported against FA4.
+\textbf{Baseline.} Our baseline is FlashAttention-4 [3], the current state of the art for exact attention on Blackwell GPUs. We run it dense, with no sparsity, in BF16. A low-bit kernel is worth training with only if it is faster than the best 16-bit kernel, so every speed and accuracy result below is reported against FA4.
 
-\textbf{Hardware.} Unless stated otherwise, measurements are from one NVIDIA B200 with PyTorch 2.14 and BF16 inputs of width 128. The kernel measurements are from 2 December 2026 and the Qwen-Image fine-tune is from 14 December 2026. VC and the baseline are measured in the same session. Timing on a rented, shared GPU is indicative. We compare each number only against the baseline measured beside it.
+\textbf{Hardware.} Unless stated otherwise, measurements are from one NVIDIA B200 with PyTorch 2.14 and BF16 inputs of width 128. VC and the baseline are always measured in the same session. The kernel measurements and the Qwen-Image fine-tune come from two sessions on different machines, and timing on a rented GPU is indicative, so we compare each number only against the baseline measured beside it.
 
 \textbf{Latency.} We report two kinds of time. \emph{Kernel only} launches the backward kernel directly on prepared operands, as the VC paper measures its forward, and reports the mean synchronized wall-clock time of 10 calls after 5 warmup calls. \emph{Whole call} is one complete forward or backward as the model issues it, including quantization, grouping and gradient mapping, and reports the GPU time of its kernels as the mean of 20 calls after 8 warmup calls.
 
 \textbf{Gradient accuracy.} For a tensor $X$ and a reference $R$ we report the relative RMS error $\|X-R\|_2/\|R\|_2$ and the cosine similarity $\langle X,R\rangle/(\|X\|_2\|R\|_2)$. The reference is exact dense attention evaluated in FP64 on the same BF16 inputs and the same upstream gradient. Inputs are random draws, deliberately peaked scores, and 512 tokens of activations captured from block 30 of the pretrained Qwen-Image transformer.
-
-\textbf{Toy regression.} A small Fourier-feature regressor fits five scalar functions for 250 steps of 512 freshly drawn points. Every method starts from the same weights and sees the same draws. We report $R^2$ on held-out points.
 
 \textbf{Qwen-Image fine-tune.} We freeze the pretrained Qwen-Image weights and train rank-16 low-rank adapters (23.6 million parameters) on the image-attention projections to reproduce one 512-by-512 portrait from its prompt. The joint sequence has 32 text tokens and 1,024 image tokens. Training runs 1,000 steps of AdamW at learning rate $10^{-4}$ with gradient clipping at 1.0. The FA4 and VC runs share the adapter initialization, target latents, noise draws and timesteps, and ran one after the other alone on the same GPU. VC uses its FP8 forward and backward in all 60 attention layers, with one reused grouping per layer. For decoded pixels in $[0,1]$, $\mathrm{PSNR}=-10\log_{10}(\mathrm{MSE})$ dB. The target is a crop of a U.S. Navy photograph of Grace Hopper taken by James S. Davis and distributed with Matplotlib. \href{https://commons.wikimedia.org/wiki/File:Grace_hopper.jpg}{Image source}.
 
@@ -146,6 +144,7 @@ Tokens & FA4 forward ($\mu$s) & VC forward kernel ($\mu$s) & Speedup\\
 8,192 & 466 & 257 & 1.81$\times$\\
 \bottomrule\end{tabular}\end{center}
 \figcap{Table 3. Forward kernel alone, from our team's internal implementation, which is not in the project repository. GPU time on one B300 with batch 1 and 24 heads. These numbers are from a different GPU and a different kernel than Tables 1 and 2.}
+Table 3 shows that the forward attention kernel can be faster still. Our team's internal forward kernel, measured alone on a B300, was 1.35 to 1.81 times faster than FA4's forward, and its advantage grew with the sequence length.
 
 \subname{Gradient accuracy}
 \begin{center}\small\begin{tabular}{llrrrrr}
@@ -166,22 +165,6 @@ Table 4 shows the price of 8-bit arithmetic. On random inputs and on Qwen-Image 
 
 The error has two sources. The forward kernel reproduces the output of its FP64 surrogate to 0.17\%, which is the BF16 floor, so the 3 to 6\% output error is the approximation of the low-bit forward itself. The gradients differ from the surrogate's own gradient by about 5\% on random and captured inputs, and by up to 32\% on peaked inputs, because the backward rounds the probabilities and the upstream gradient again. These figures are the same to the fourth digit when the kernels are replaced by their FP64 reference, so the kernels add no error of their own.
 
-\subname{Toy regression}
-\begin{center}\small\begin{tabular}{lrrr}
-\toprule
-Function & FP32 & FA4 & VC\\
-\midrule
-$\sin(3x)+0.5x$ & 0.99445 & 0.99454 & 0.99458\\
-$2x-1$ & 0.99968 & 0.99968 & 0.99963\\
-$x^2+x$ & 0.99776 & 0.99774 & 0.99762\\
-$\sin(x)$ & 0.99857 & 0.99857 & 0.99873\\
-$\sin(2x)+\cos(3x)$ & 0.99752 & 0.99752 & 0.99745\\
-\midrule
-ms per step & 6.16 & 6.11 & 6.90\\
-\bottomrule\end{tabular}\end{center}
-\figcap{Table 5. Held-out $R^2$ after 250 steps and mean wall-clock time per training step. VC reuses its grouping.}
-VC fitted all five functions. Its held-out $R^2$ was within 0.0002 of the FP32 control on every function (Table 5). At 512 tokens the step time is mostly Python and launch overhead.
-
 \subname{Qwen-Image fine-tune}
 \begin{center}\small\begin{tabular}{lrr}
 \toprule
@@ -197,29 +180,40 @@ Sample PSNR at step 1,000 (dB) & 19.99 & 24.38\\
 Training time (s) & 461 & 542\\
 Peak GPU memory (GiB) & 39.75 & 41.10\\
 \bottomrule\end{tabular}\end{center}
-\figcap{Table 6. Single-image Qwen-Image fine-tune, 1,000 steps on one B200, both runs in one session.}
+\figcap{Table 5. Single-image Qwen-Image fine-tune, 1,000 steps on one B200, both runs in one session.}
 \begin{center}\includegraphics[width=\linewidth]{qwen-progress.pdf}\end{center}
 \figcap{Figure 2. Samples decoded with a fixed seed during the FA4 and VC fine-tunes, and the target.}
-VC trained to nearly the same loss as FA4. Over the last 20 steps its loss averaged 0.0927 against 0.0907, a difference of 2.2\%, and over all 1,000 steps the difference was 1.4\% (Table 6). Both runs saw the same noise at every step, so the losses can also be compared step by step: the median ratio of the VC loss to the FA4 loss was 1.015, and no step had a VC loss above three times FA4's. The decoded samples of both runs converge to the target portrait, including the glasses, the cap emblem and the ribbon bars (Figure 2).
+VC trained to nearly the same loss as FA4. Over the last 20 steps its loss averaged 0.0927 against 0.0907, a difference of 2.2\%, and over all 1,000 steps the difference was 1.4\% (Table 5). Both runs saw the same noise at every step, so the losses can also be compared step by step: the median ratio of the VC loss to the FA4 loss was 1.015, and no step had a VC loss above three times FA4's. The decoded samples of both runs converge to the target portrait, including the glasses, the cap emblem and the ribbon bars (Figure 2).
 
 The final PSNR is one image decoded with one seed, and it moves by several dB between runs of the same configuration. Here VC ended 4.4 dB above FA4, after trailing it by 2.1 dB at step 500. We therefore read the PSNR as evidence that both methods reproduce the portrait, and not as evidence that VC gives better images.
 
-The VC run took 542 s against 461 s for FA4, or 18\% longer, and used 1.35 GiB more memory. This is the overhead around the kernels that Table 2 measures, and it is not what this experiment tests. The run also reproduced our VC fine-tune of 2 December on a different B200: the median ratio of the two VC losses on matched steps was 1.0004.
+The VC run took 542 s against 461 s for FA4, or 18\% longer, and used 1.35 GiB more memory. This is the overhead around the kernels that Table 2 measures, and it is not what this experiment tests. The run also reproduced an earlier VC fine-tune that we ran on a different B200: the median ratio of the two VC losses on matched steps was 1.0004.
 
 \secname{Discussion}
-\textbf{Where the time goes.} The kernels are faster than FA4's, and the code around them loses that time. In the forward, quantization costs as much as the attention kernel. In the backward, preparing the operands and mapping the gradients back bring a whole call past FA4's. Through the Python training wrapper a backward call never drops below about 0.5 ms, because the wrapper launches many small kernels. The next steps are to fuse quantization into the attention kernels, to combine the internal forward kernel with the fused quantization kernels of this repository, and to remove the launch overhead.
+\subname{Time improvement}
+The backward kernel is 1.27 to 1.45 times faster than FA4's backward (Table 1), which shows that an attention backward with every matrix product in FP8 can outrun the best 16-bit kernel on Blackwell. This improvement does not yet carry over to a whole call or to a training step. A whole backward call is 6 to 24\% slower than FA4's (Table 2), and the fine-tune took 18\% longer (Table 5).
 
-\textbf{Is the gradient error acceptable?} A gradient that is 7 to 9\% away from exact attention was sufficient for both training tasks we tried. The toy fits matched the FP32 control, and the Qwen-Image fine-tune ended within 2\% of the loss of FA4. The direction of the gradient is well preserved even where its magnitude is not. The peaked case is a warning: when the probability mass sits on very few keys, the error in $dQ$ and $dK$ is several times larger. Neither training task shows how a model whose attention is that sharp would train.
+The difference is spent outside the attention kernels. In the forward, quantizing the operands takes as long as the attention kernel itself (0.331 ms against 0.310 ms at the largest shape), and $k$-means adds another 0.330 ms on every fourth call. In the backward, preparing the operands and mapping the gradients back to the original order cost more than the kernel saves. The training wrapper also launches many small kernels from Python, so a backward call through it never takes less than about 0.5 ms.
 
-\textbf{Limitations.} The fine-tune uses one image, one prompt and one seed. The forward-kernel speedup in Table 3 comes from an internal kernel on a different GPU. All timings are from one rented GPU in one session.
+None of this overhead is inherent to the method. Fusing quantization and gradient mapping into the attention kernels, combining the internal forward kernel with the fused quantization kernels of this repository, and replacing the Python wrapper with a single launch should bring the speed of a training step close to the speed of the kernel.
+
+\subname{Error range}
+The gradients of the backward kernel are 4 to 9\% away from those of exact attention on random inputs and on Qwen-Image activations, against less than 0.5\% for FA4 (Table 4). The error has two sources: the low-bit forward that the backward differentiates, whose output is already 3 to 6\% away from exact attention, and the backward's own rounding of the probabilities and of the upstream gradient, which moves the gradients about 5\% away from those of the forward's surrogate. The direction of the gradient is well preserved, with a cosine similarity above 0.997.
+
+An error of this size was acceptable for the training task we tried. In the Qwen-Image fine-tune, the VC loss ended about 2\% above the FA4 loss, no step had a loss above three times FA4's, and the decoded samples converged to the target.
+
+The error is not uniform across inputs. When the probability mass sits on very few keys, the error in $dQ$ and $dK$ rises to 30 to 33\%, and the 16-bit baseline also loses accuracy there (23\%). Our fine-tune does not show how a model whose attention is that sharp would train.
+
+\subname{Limitations}
+The evidence that training works comes from a single fine-tune with one image, one prompt and one seed, and the final PSNR of such a run varies by several dB between runs. The forward-kernel speedup in Table 3 was measured with an internal kernel on a different GPU and cannot be combined with the other timings. Each set of timings comes from a single session on a rented GPU, so small differences between them should not be over-interpreted. Finally, our implementation supports only non-causal attention with a head width of 128.
 
 \secname{Conclusion}
-We built a backward pass for VC-Attention that keeps every matrix product in FP8, and implemented it as a CUDA kernel for Blackwell GPUs that reuses the operands and the grouping of the forward. The kernel alone is 1.27 to 1.45 times faster than FA4's backward. Its gradients are 7 to 9\% away from exact attention, and training still converged: a Qwen-Image fine-tune ended within 2\% of the loss of FA4. What remains is engineering around the kernels, so that the speed of the kernel becomes the speed of a training step, and evaluation on more than one image.
+We built a backward pass for VC-Attention that keeps every matrix product in FP8, and implemented it as a CUDA kernel for Blackwell GPUs that reuses the operands and the grouping of the forward. The kernel alone is 1.27 to 1.45 times faster than FA4's backward. Its gradients are 4 to 9\% away from exact attention, and training still converged: a Qwen-Image fine-tune ended with a loss about 2\% above that of FA4. What remains is engineering around the kernels, so that the speed of the kernel becomes the speed of a training step, and evaluation on more than one image.
 
 
 \secname{Author contributions and materials}
 \input{contributions}
-The team's \href{https://github.com/Jurgis659/TinyML-project/pull/1}{implementation branch} contains the kernels and experiment commands. The \href{https://github.com/Jurgis659/TinyML-project/pull/2}{validated study branch} packages measured evidence and the presentation. Access requires membership in the project repository. Our team also prepared an \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/demo/index.html}{offline demonstrator} and a \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/demo/walkthrough.mp4}{recorded walkthrough} for reviewing the measurements. Download the HTML to use its controls locally. The appendix gives the numerical preflight command.
+The CUDA kernels, their tests and the measurements of this report are in the \href{https://github.com/Jurgis659/TinyML-project/pull/5}{\texttt{perf/vc-forward-fp8} branch} of the project repository. The earlier Triton prototype is in the \href{https://github.com/Jurgis659/TinyML-project/pull/1}{implementation branch}, and the \href{https://github.com/Jurgis659/TinyML-project/pull/2}{validated study branch} packages its measured evidence and the presentation. Access requires membership in the project repository. Our team also prepared an \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/demo/index.html}{offline demonstrator} and a \href{https://github.com/Jurgis659/TinyML-project/blob/proposal/validated-study-and-poster/docs/demo/walkthrough.mp4}{recorded walkthrough} for reviewing the measurements of that earlier study. Download the HTML to use its controls locally. The appendix gives the numerical preflight command of the prototype.
 \section*{References}
 \small
 \source{1}{X.\ Li et al., \emph{VC-Attention: Value Smoothing and Softmax Casting for Low-bit Attention}, 2026}{https://arxiv.org/abs/2609.15810}

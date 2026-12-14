@@ -17,9 +17,9 @@ The report describes the VC CUDA kernels and compares them with dense FlashAtten
 | Part of the report | Evidence |
 | --- | --- |
 | Backward kernel latency (Table 1) | [`vc-cuda-latency`](../../benchmarks/results/proposal-study/vc-cuda-latency/README.md) |
-| Whole-call latency, gradient accuracy and toy regression (Tables 2, 4 and 5) | [`vc-cuda-kernels`](../../benchmarks/results/proposal-study/vc-cuda-kernels/README.md) |
+| Whole-call latency and gradient accuracy (Tables 2 and 4) | [`vc-cuda-kernels`](../../benchmarks/results/proposal-study/vc-cuda-kernels/README.md) |
 | Forward kernel of the internal implementation (Table 3) | [`vc-internal-forward`](../../benchmarks/results/proposal-study/vc-internal-forward/README.md) |
-| Qwen-Image fine-tune against FA4 (Table 6, Figure 2) | [`vc-cuda-kernels/qwen-fa4`](../../benchmarks/results/proposal-study/vc-cuda-kernels/qwen-fa4/README.md) |
+| Qwen-Image fine-tune against FA4 (Table 5, Figure 2) | [`vc-cuda-kernels/qwen-fa4`](../../benchmarks/results/proposal-study/vc-cuda-kernels/qwen-fa4/README.md) |
 | Kernel diagram (Figure 1) | `docs/poster/vc-backward-diagram.png` |
 | Appendix: prototype preflight and the V-Smooth / ExpCast ablation | `docs/evidence/vc-training-preflight-b200.json`, [`vc-ablation`](../../benchmarks/results/proposal-study/vc-ablation/README.md) |
 
